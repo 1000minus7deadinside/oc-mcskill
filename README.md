@@ -75,7 +75,7 @@ run
 wget -f https://raw.githubusercontent.com/1000minus7deadinside/oc-mcskill/main/install_ae2.lua /tmp/i.lua && /tmp/i.lua
 ```
 
-Файлы ставятся в `/home/ae/`. Пользовательский файл `/home/ae/ae_conf.lua` установщик **никогда не перезаписывает**. Команды `ae` и `ae_test` прописываются в `/home/bin`. Автозапуск — по желанию, лучше после теста.
+Файлы ставятся в `/home/ae/`. Пользовательский файл `/home/ae/ae_conf.lua` установщик **никогда не перезаписывает**. **Обновление** — та же команда `wget`. Команды `ae` и `ae_test` прописываются в `/home/bin`. Автозапуск — по желанию, лучше после теста.
 
 Дальше:
 
@@ -83,6 +83,8 @@ wget -f https://raw.githubusercontent.com/1000minus7deadinside/oc-mcskill/main/i
 ae_test
 ae
 ```
+
+**Очки OpenPeripheral (необязательно):** HUD с крафтами, зависшими крафтами красным, счётчиками и мигающей тревогой, команды из чата `$$`. Нужны Terminal Glasses Bridge у Адаптера и очки (ПКМ по мосту для привязки). Команда `hud status`, раздел 14 гайда. `ae_test` печатает полный список методов МЭ (и `me dump` → `/home/ae/ae_methods.txt`).
 
 Подробности — в [ae2/README.md](ae2/README.md) и гайде [ae2/guides/GUIDE.md](ae2/guides/GUIDE.md).
 

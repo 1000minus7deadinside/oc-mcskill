@@ -267,6 +267,7 @@ local PLAN = {
   { "ae2/ae.lua",      "ae.lua" },
   { "ae2/ae_lib.lua",  "ae_lib.lua" },
   { "ae2/ae_ui.lua",   "ae_ui.lua" },
+  { "ae2/ae_hud.lua",  "ae_hud.lua" },
   { "ae2/ae_cfg.lua",  "ae_cfg.lua" },
   { "ae2/ae_test.lua", "ae_test.lua" },
   { "ae2/setup.lua",   "setup.lua" },

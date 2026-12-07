@@ -66,6 +66,58 @@ else
     else no("Полный скан: " .. tostring(se) .. " — на такой сети не включай scan_interval") end
   end
 end
+-- ---------- очки OpenPeripheral (необязательно)
+do
+  local H = require("ae_hud")
+  local ga, gt = H.find()
+  if not ga then
+    info("очки не найдены (Terminal Glasses Bridge через Адаптер). Это необязательно: монитор работает и без HUD.")
+    info("Если мост стоит, а тут пусто: он должен касаться Адаптера; список компонентов выше.")
+  else
+    ok("Мост очков: " .. gt .. " " .. ga)
+    local gp = component.proxy(ga)
+    local gm = {}
+    for k in pairs(component.methods(ga)) do gm[#gm + 1] = k end; table.sort(gm)
+    info("Методы моста: " .. table.concat(gm, ", "))
+    local need = { "addText", "addBox", "sync", "clear", "getUsers" }
+    for _, m in ipairs(need) do if not (gp and gp[m]) then no("у моста нет метода " .. m) end end
+    local okU, us = pcall(gp.getUsers)
+    local names = {}
+    if okU and type(us) == "table" then for i = 1, (us.n or #us) do if type(us[i]) == "table" then names[#names + 1] = tostring(us[i].name) end end end
+    info("Игроки с очками: " .. (#names > 0 and table.concat(names, ", ") or "никого (надень очки, привязанные ПКМ к мосту)"))
+    -- проба: создать текст и сразу удалить
+    local okT, t = pcall(gp.addText, 20, 20, "ae_test: очки работают", 0x55FF55)
+    if okT and t then
+      local m = {}
+      for _, n in ipairs({ "setText", "setColor", "setAlpha", "setOpacity", "setScale", "setX", "setY", "setZ", "setScreenAnchor", "delete" }) do
+        if rawget(t, n) ~= nil then m[#m + 1] = n end
+      end
+      ok("Объект Text создан; методы объекта: " .. table.concat(m, ", "))
+      if gp.sync then pcall(gp.sync) end
+      os.sleep(3)
+      if rawget(t, "delete") then pcall(t.delete) end
+      if gp.sync then pcall(gp.sync) end
+      info("(текст был на очках 3 секунды и удалён)")
+    else no("addText не сработал: " .. tostring(t)) end
+  end
+end
+-- ---------- полный список методов МЭ-компонентов (пришли файл разработчику)
+do
+  local lines, n = {}, 0
+  for addr, t in component.list() do
+    if t:find("^me_") or t:find("appeng") or t:find("^ae") then
+      n = n + 1
+      lines[#lines + 1] = "=== " .. t .. " " .. addr
+      for _, l in ipairs(L.dumpMethods(addr)) do lines[#lines + 1] = l end
+    end
+  end
+  if n > 0 then
+    print("--- ВСЕ методы МЭ-компонентов (" .. n .. " шт.) ---")
+    for _, l in ipairs(lines) do print(l) end
+    local f = io.open("/home/ae/ae_methods.txt", "w")
+    if f then f:write(table.concat(lines, "\n"), "\n"); f:close(); info("Тот же список записан в /home/ae/ae_methods.txt (edit /home/ae/ae_methods.txt)") end
+  end
+end
 for _, t in ipairs({ "redstone", "beep", "internet" }) do
   if component.list(t, true)() then info("Есть необязательный компонент: " .. t) end
 end

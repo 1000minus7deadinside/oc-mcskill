@@ -91,8 +91,8 @@ function U.autoLayout(cfg)
       W(cfg, "jobs", half + 1, y0 + top, aw - half, ah - top) } },
     { name = "Сеть", widgets = {
       W(cfg, "power", 1, y0, half, 8),
-      W(cfg, "storage", 1, y0 + 8, half, math.max(4, ah - 8 - 6)),
-      W(cfg, "info", 1, y0 + ah - 6, half, 6),
+      W(cfg, "storage", 1, y0 + 8, half, math.max(4, ah - 8 - 8)),
+      W(cfg, "info", 1, y0 + ah - 8, half, 8),
       W(cfg, "top", half + 1, y0, aw - half, top),
       W(cfg, "fluids", half + 1, y0 + top, aw - half, ah - top) } },
     { name = "Журнал", widgets = { W(cfg, "log", 1, y0, aw, ah) } },
@@ -300,6 +300,8 @@ T.info = { title = "Состояние", desc = "компонент МЭ, воз
     else out[#out + 1] = { { "МЭ не найдена: " .. tostring(S.meErr), th.bad } } end
     out[#out + 1] = { { "Автокрафт: " .. (S.cfg.auto.enabled and "ВКЛ" or "выкл") .. ", тревога: " ..
                         (S.cfg.alarm.enabled and (S.muteUntil and "тихо" or "вкл") or "выкл") .. ", опрос " .. S.cfg.interval .. "с", th.fg } }
+    local hs, hc = S.hud, S.cfg.hud
+    out[#out + 1] = { { "Очки: " .. (not hc.enabled and "выкл" or (hs and hs.br and ("мост " .. hs.addr:sub(1, 8) .. ", игроков " .. #(hs.userList or {})) or "моста нет")), (hs and hs.br) and th.fg or th.dim } }
     out[#out + 1] = { { "ОЗУ: " .. math.floor(computer.freeMemory() / 1024) .. "/" .. math.floor(computer.totalMemory() / 1024) .. " КБ, работаю " .. L.dur(computer.uptime() - S.t0), th.dim } }
     return out
   end }

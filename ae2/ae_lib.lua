@@ -149,7 +149,7 @@ function L.deepcopy(t)
   if type(t) ~= "table" then return t end
   local r = {}; for k, v in pairs(t) do r[k] = L.deepcopy(v) end; return r
 end
-local MERGE = { alarm = true, auto = true, log = true, theme = true }
+local MERGE = { alarm = true, auto = true, log = true, theme = true }  -- hud сливается в ae.lua (ensureHud)
 function L.loadConf()
   local def = dofile(L.DIR .. "ae_cfg.lua")
   local user, err = L.loadTable(L.CONF)
@@ -390,6 +390,21 @@ function L.cpuDetail(c)
   d.remaining = a + p
   d.sig = a .. "/" .. an .. "/" .. p .. "/" .. pn .. "/" .. s .. "/" .. sn
   return d
+end
+
+-- полный список методов компонента с описаниями (component.doc), чтобы можно было прислать разработчику
+function L.dumpMethods(addr)
+  local out = {}
+  local ok, ms = pcall(component.methods, addr)
+  if not ok or type(ms) ~= "table" then return out, tostring(ms) end
+  local names = {}
+  for k in pairs(ms) do names[#names + 1] = k end
+  table.sort(names)
+  for _, k in ipairs(names) do
+    local okd, doc = pcall(component.doc, addr, k)
+    out[#out + 1] = k .. (ms[k] and "  [direct]" or "") .. "  —  " .. ((okd and doc) and tostring(doc) or "(нет описания)")
+  end
+  return out
 end
 
 ---------------------------------------------------------------- тренды

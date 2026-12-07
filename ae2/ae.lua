@@ -4,7 +4,7 @@
 -- Выход: команда quit или Ctrl+C.
 local DIR = "/home/ae/"
 if not package.path:find(DIR, 1, true) then package.path = DIR .. "?.lua;" .. package.path end
-package.loaded.ae_lib = nil; package.loaded.ae_ui = nil   -- всегда свежие файлы после правки
+package.loaded.ae_lib = nil; package.loaded.ae_ui = nil; package.loaded.ae_hud = nil   -- всегда свежие файлы после правки
 
 local component = require("component")
 local computer = require("computer")
@@ -12,6 +12,7 @@ local event = require("event")
 local unicode = require("unicode")
 local L = require("ae_lib")
 local U = require("ae_ui")
+local H = require("ae_hud")
 local num = L.num
 
 local args = { ... }
@@ -19,11 +20,19 @@ local ONESHOT = #args > 0
 
 ---------------------------------------------------------------- состояние
 local cfg, cfgErr = L.loadConf()
+local function ensureHud()                  -- добавить недостающие настройки HUD очков
+  local hd = H.defaults()
+  if type(cfg.hud) == "table" then for k, v in pairs(cfg.hud) do hd[k] = v end end
+  if type(hd.allow) ~= "table" then hd.allow = {} end
+  if type(hd.widgets) ~= "table" then hd.widgets = H.defaults().widgets end
+  cfg.hud = hd
+end
+ensureHud()
 local S = {
   cfg = cfg, data = {}, cpus = nil, cpuInfo = {}, jobs = {}, problems = {}, power = nil, fluids = nil, fluidList = nil,
   scan = nil, page = 1, edit = { on = false, sel = nil, step = 1 }, input = "", hist = {}, histPos = 0,
   msg = "", t0 = computer.uptime(), layoutDirty = true, running = true, queue = {}, nextJob = 1,
-  next = { poll = 0, power = 0, fluid = 0, scan = 0 }, alarmed = {}, lastFind = {}, rs = nil,
+  next = { poll = 0, power = 0, fluid = 0, scan = 0, hud = 0 }, alarmed = {}, lastFind = {}, rs = nil, hud = H.new(),
 }
 
 function S.say(m, c) S.msg = tostring(m); S.msgColor = cfg.theme[c or "fg"] or cfg.theme.fg; if ONESHOT then print(m) end end
@@ -63,6 +72,7 @@ end
 local function alarm(text)
   L.log(cfg, "alarm", text)
   local now = computer.uptime()
+  S.lastAlarm = { text = tostring(text), t = now }
   if not cfg.alarm.enabled or (S.muteUntil and now < S.muteUntil) then return end
   if now - (S.lastBeep or -1e9) < (cfg.alarm.cooldown or 60) then return end
   S.lastBeep = now
@@ -394,6 +404,7 @@ cmd("quit", "quit", "выйти из программы (или Ctrl+C)", functi
 cmd("save", "save", "сохранить настройки в /home/ae/ae_conf.lua", function() if S.save() then S.say("Сохранено", "ok") end end)
 cmd("reload", "reload", "перечитать ae_conf.lua (после ручной правки)", function()
   local c = L.loadConf(); for k in pairs(cfg) do cfg[k] = nil end; for k, v in pairs(c) do cfg[k] = v end
+  ensureHud(); S.next.hud = 0
   if not ONESHOT then if not cfg.pages then U.autoLayout(cfg) end; U.clampAll(cfg) end
   S.layoutDirty = true; S.say("Настройки перечитаны", "ok")
 end)
@@ -672,7 +683,21 @@ cmd("res", "res <ширина> <высота> | res max", "разрешение 
   if a[1] == "max" then cfg.res = { 0, 0 } else cfg.res = { nInt(a[1], "ширина"), nInt(a[2], "высота") } end
   changed(); S.say("Сохранено. Перезапусти программу (quit, ae); раскладку обнови: layout auto", "info")
 end)
-cmd("me", "me [адрес|auto]", "какой МЭ-компонент используется и что умеет; выбрать другой", function(a)
+cmd("me", "me [адрес|auto|dump]", "какой МЭ-компонент используется и что умеет; dump — записать ВСЕ методы с описаниями в /home/ae/ae_methods.txt", function(a)
+  if a[1] == "dump" then
+    local lines = {}
+    for addr, t in component.list() do
+      if t:find("^me_") or t:find("appeng") or t:find("^ae") then
+        lines[#lines + 1] = "=== " .. t .. " " .. addr
+        for _, l in ipairs(L.dumpMethods(addr)) do lines[#lines + 1] = l end
+      end
+    end
+    if #lines == 0 then error("МЭ-компонентов не найдено", 0) end
+    local f = io.open("/home/ae/ae_methods.txt", "w")
+    if not f then error("не могу записать /home/ae/ae_methods.txt", 0) end
+    f:write(table.concat(lines, "\n"), "\n"); f:close()
+    S.say("Записано " .. #lines .. " строк в /home/ae/ae_methods.txt (открой: edit /home/ae/ae_methods.txt)", "ok"); return
+  end
   if a[1] then cfg.me_address = (a[1] ~= "auto") and component.get(a[1]) or nil; S.me = nil; S.save() end
   needME()
   S.print("МЭ: " .. S.me.kind .. " " .. S.me.addr, "info")
@@ -693,18 +718,50 @@ cmd("log", "log [N|clear]", "последние события (весь жур�
   for i, e in ipairs(L.ring) do if i > n then break end; S.print(e.s) end
 end)
 
-local function exec(line)
+cmd("hud", "hud <подкоманда>", "HUD на очках OpenPeripheral (hud status — всё состояние; hud on|off, add, del, move, pos, scale, alpha, ...)", function(a) H.command(S, a) end)
+
+local function exec(line, reply)
   local a = L.split(line)
   if #a == 0 then return end
   local name = table.remove(a, 1)
   local c = C[name] or C[L.lower(name)]
   if not c then S.say("Нет команды «" .. name .. "». help — список", "bad"); return end
   outBuf = nil
-  if S.out then S.out = nil; S.layoutDirty = true end
+  if reply then S.msg = "" else if S.out then S.out = nil; S.layoutDirty = true end end
   local ok, err = pcall(c.fn, a, line)
   if not ok then S.say("Ошибка: " .. tostring(err), "bad") end
-  if outBuf and not ONESHOT then outBuf.title = line; S.out = outBuf; S.layoutDirty = true end
+  if reply then                           -- команда из чата очков: ответ показываем в HUD, а не на экране ПК
+    local lines = {}
+    if S.msg ~= "" then lines[1] = { S.msg, S.msgColor } end
+    for _, l in ipairs(outBuf or {}) do lines[#lines + 1] = l end
+    local lim = cfg.hud.reply_lines or 12
+    if #lines > lim then lines[lim] = { "... (всего " .. #lines .. " строк, полностью — на экране ПК)", cfg.theme.dim }; for i = #lines, lim + 1, -1 do lines[i] = nil end end
+    S.hudReply = { lines = lines, untilT = computer.uptime() + (cfg.hud.reply_sec or 12) }
+    S.next.hud = 0
+  elseif outBuf and not ONESHOT then outBuf.title = line; S.out = outBuf; S.layoutDirty = true end
   outBuf = nil
+end
+-- команда из чата очков: $$ команда
+local function glassesCommand(ev, now)
+  local n = ev.n or #ev
+  local line = tostring(ev[n] or ""):gsub("^%s*%$%$%s*", "")
+  local user = tostring(ev[n - 2] or "?")
+  local h = cfg.hud
+  local function deny(why)
+    L.log(cfg, "alarm", "Очки: отказано " .. user .. " «" .. line .. "»: " .. why)
+    S.hudReply = { lines = { { why, cfg.theme.bad } }, untilT = now + 8 }; S.next.hud = 0
+  end
+  if not h.chat then return deny("команды из чата выключены (hud chat on)") end
+  if #h.allow > 0 then
+    local okU = false
+    for _, x in ipairs(h.allow) do if x == L.lower(user) then okU = true end end
+    if not okU then return deny("тебе нельзя (hud allow " .. user .. ")") end
+  end
+  local first = L.split(line)[1]
+  if not first then return end
+  if H.BLOCKED_CHAT[L.lower(first)] then return deny("эту команду можно только с клавиатуры ПК") end
+  L.log(cfg, "cmd", "Очки (" .. user .. "): " .. line)
+  exec(line, true)
 end
 S.exec = exec
 
@@ -741,6 +798,7 @@ end
 
 ---------------------------------------------------------------- запуск / остановка
 local function cleanup()
+  pcall(H.shutdown, S)                    -- убрать свои объекты с очков
   rsSet(0)
   U.restore()
   if S.cfgDirty then S.save() end
@@ -752,8 +810,14 @@ local function mainLoop()
   while S.running do
     local now = computer.uptime()
     local worked = step(now)
+    if now >= S.next.hud then
+      local okH, d = pcall(H.update, S, now)
+      if not okH then S.hud.err = tostring(d); d = 30; L.log(cfg, "fail", "HUD: " .. tostring(S.hud.err)) end
+      S.next.hud = now + (tonumber(d) or 1)
+    end
     if S.dirty or now >= nextDraw then U.draw(S); S.dirty = false; nextDraw = now + 1 end
     local timeout = (#S.queue > 0) and 0.05 or math.max(0.05, math.min(1, S.next.poll - now))
+    timeout = math.max(0.05, math.min(timeout, S.next.hud - now))
     local ev = table.pack(event.pull(timeout))
     local e = ev[1]
     if e == "interrupted" then S.running = false
@@ -762,7 +826,19 @@ local function mainLoop()
     elseif e == "touch" and ev[2] == U.gpu.getScreen() then U.touch(S, ev[3], ev[4]); S.dirty = true
     elseif e == "scroll" and ev[2] == U.gpu.getScreen() then U.scroll(S, ev[3], ev[4], ev[5]); S.dirty = true
     elseif e == "component_removed" and S.me and ev[2] == S.me.addr then S.me = nil; S.queue = {}; L.log(cfg, "fail", "МЭ-компонент отключён")
-    elseif e == "component_added" and not S.me then S.next.poll = 0 end
+    elseif e == "component_removed" and S.hud.addr and ev[2] == S.hud.addr then
+      S.hud.br, S.hud.surf, S.hud.objs, S.hud.retry = nil, nil, {}, 0; L.log(cfg, "fail", "Мост очков отключён")
+    elseif e == "component_added" then
+      if not S.me then S.next.poll = 0 end
+      if not S.hud.br then S.hud.retry = 0; S.next.hud = 0 end
+    elseif e == "glasses_chat_command" then
+      if S.hud.addr and ev[2] == S.hud.addr then
+        local okG, errG = pcall(glassesCommand, ev, now); if not okG then L.log(cfg, "fail", "Очки: " .. tostring(errG)) end
+        S.dirty = true
+      end
+    elseif e and e:sub(1, 8) == "glasses_" then
+      if e == "glasses_attach" or e == "glasses_detach" then H.onEvent(S, ev, now) end
+    end
   end
 end
 
