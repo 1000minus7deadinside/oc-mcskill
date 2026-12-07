@@ -394,6 +394,7 @@ end
 function T:deposit(nick, money, n)
   local ok, err = self:pre(nick); if not ok then return { ok = false, msg = err } end
   n = L.int(n, 1, self.cap); if not n then return { ok = false, msg = "Неверное число" } end
+  if type(money) ~= "table" or type(money.fp) ~= "table" then return { ok = false, msg = "Владелец ещё не выбрал предмет для этой валюты" } end
   local st = self:scan(); if not st then return { ok = false, msg = "Встаньте на PIM" } end
   local have = T.count(st, money.fp)
   if have < 1 then return { ok = false, msg = "У вас нет подходящих «" .. (money.fp.label or "денег") .. "» (подделки, переименованные и повреждённые не принимаются)" } end

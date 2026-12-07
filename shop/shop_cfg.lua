@@ -79,7 +79,7 @@ function C.migrate(cfg)
     end
     if type(e.pays) == "table" and #e.pays > 0 then e.pay = e.pays[1] end
   end
-  -- валюты: первая всегда «Эмы» (коротко «эм»), вносится предметом «Деньги»
+  -- валюты: первая всегда «Эмы» (коротко «эм»); предмет для внесения выбирает владелец из списка МЭ (если в старом конфиге был cfg.money — берём его)
   if type(cfg.currencies) ~= "table" or #cfg.currencies == 0 then
     local c1 = { id = "1", name = "Эмы", short = (type(cfg.unit) == "string" and cfg.unit ~= "" and cfg.unit) or "эм" }
     if type(cfg.money) == "table" and type(cfg.money.fp) == "table" then c1.fp = cfg.money.fp end
