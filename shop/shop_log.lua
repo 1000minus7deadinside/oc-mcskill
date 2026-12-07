@@ -228,7 +228,7 @@ function G:format(rec)
   local nick = rec.disp or rec.nick or ""
   local item = rec.item or ""
   local qty = rec.qty and (L.fmt(rec.qty) .. " шт.") or ""
-  local sum = rec.sum and ((rec.sum > 0 and "+" or "") .. L.fmt(rec.sum) .. " эм") or ""
+  local sum = rec.sum and ((rec.sum > 0 and "+" or "") .. L.fmt(rec.sum) .. " " .. (rec.curName or "эм")) or ""
   local msg = rec.msg or ""
   local parts = { t, till, nick, ru, item, qty, sum, msg }
   local out = {}
@@ -244,7 +244,7 @@ function G:make(typ, fields)
     seq = fields.seq, cls = cls, typ = typ, date = date, up = L.uptime(),
     nick = fields.nick and L.nickKey(fields.nick) or fields.nick,
     disp = fields.disp or fields.nick, till = fields.till, item = fields.item,
-    qty = fields.qty, sum = fields.sum, msg = fields.msg, by = fields.by
+    qty = fields.qty, sum = fields.sum, msg = fields.msg, by = fields.by, cur = fields.cur, curName = fields.curName
   }
   return rec
 end

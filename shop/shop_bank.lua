@@ -205,9 +205,43 @@ local function foldMap(map, merge)
   end
   return new
 end
+-- Мультивалютность: st.acc[nick] = { [curId] = сумма } (curId — строка "1", "2", ...).
+-- Старый формат (число) = баланс в валюте "1" (Эмы).
+local function curKey(c)
+  local n = L.int(c, 1, 1000)
+  return tostring(n or 1)
+end
+local function asCur(v)
+  if type(v) == "table" then return v end
+  local n = tonumber(v) or 0
+  if n == 0 then return {} end
+  return { ["1"] = n }
+end
+local function mergeCur(a, b)
+  a = asCur(a); b = asCur(b)
+  for c, v in pairs(b) do a[c] = (tonumber(a[c]) or 0) + (tonumber(v) or 0) end
+  return a
+end
+local function curBal(v, c)
+  if type(v) == "number" then return c == "1" and v or 0 end
+  if type(v) == "table" then return tonumber(v[c]) or 0 end
+  return 0
+end
+local function setCur(st, k, c, v)
+  local a = asCur(st.acc[k])
+  a[c] = v
+  st.acc[k] = a
+end
+local function balsCopy(v)
+  local a, out = asCur(v), {}
+  for c, x in pairs(a) do out[c] = tonumber(x) or 0 end
+  return out
+end
+
 function B:migrate()
   local st = self.st
-  st.acc = foldMap(st.acc, function(a, b) return (tonumber(a) or 0) + (tonumber(b) or 0) end)
+  st.acc = foldMap(st.acc, mergeCur)
+  for k, v in pairs(st.acc) do st.acc[k] = asCur(v) end
   st.owed = foldMap(st.owed, function(a, b)
     if type(a) ~= "table" then a = {} end
     if type(b) == "table" then for i = 1, #b do a[#a + 1] = b[i] end end
@@ -227,7 +261,7 @@ function B:canon(nick, display)
   if not L.nickOk(nick) then return nil end
   local k = L.nickKey(nick)
   local st = self.st
-  if nick ~= k and st.acc[nick] then st.acc[k] = (st.acc[k] or 0) + (st.acc[nick] or 0); st.acc[nick] = nil end
+  if nick ~= k and st.acc[nick] then st.acc[k] = mergeCur(st.acc[k], st.acc[nick]); st.acc[nick] = nil end
   if nick ~= k and st.owed[nick] then
     local a, b = st.owed[k] or {}, st.owed[nick]
     if type(b) == "table" then for i = 1, #b do a[#a + 1] = b[i] end end
@@ -243,7 +277,9 @@ function B:trimHist()
   if n <= HIST_MAX then return end
   local arr = {}
   for k, h in pairs(st.hist) do
-    local keep = (st.acc[k] or 0) > 0 or (st.owed[k] and #st.owed[k] > 0)
+    local keep = false
+    for _, v in pairs(asCur(st.acc[k])) do if (tonumber(v) or 0) > 0 then keep = true end end
+    keep = keep or (st.owed[k] and #st.owed[k] > 0)
     arr[#arr + 1] = { k = k, last = (h and h.lastu) or 0, keep = keep }
   end
   table.sort(arr, function(a, b)
@@ -267,7 +303,7 @@ function B:save(req)
       price = req.price, per = req.per, used = req.used, delta = req.delta, item = req.item,
       qty = req.qty, lkey = req.lkey, lmax = req.lmax, info = req.info, realtx = req.realtx,
       idx = req.idx, id = req.id, delivered = req.delivered, by = req.by,
-      visits = req.visits, last = req.last, tin = req.tin, tout = req.tout
+      visits = req.visits, last = req.last, tin = req.tin, tout = req.tout, cur = req.cur
     })
     local ok, err = L.appendChecked(self.jnlPath, payload)
     if not ok then
@@ -292,9 +328,14 @@ function B:save(req)
   return self:compact(true)
 end
 B.nickOk = L.nickOk
-function B:bal(nick)
+-- баланс в валюте cur (по умолчанию "1" = Эмы)
+function B:bal(nick, cur)
   local k = self:canon(nick)
-  return (k and self.st.acc[k]) or 0
+  return (k and curBal(self.st.acc[k], curKey(cur))) or 0
+end
+function B:bals(nick)
+  local k = self:canon(nick)
+  return balsCopy(k and self.st.acc[k])
 end
 function B:openOf(nick)
   local k = L.nickKey(nick) or nick
@@ -360,12 +401,12 @@ function B:op(req, ctx)
         self:save(req)
       end
     end
-    return { ok = true, bal = self:bal(k), busy = otx ~= nil, owed = owed and #owed or 0,
+    return { ok = true, bal = self:bal(k), bals = self:bals(k), busy = otx ~= nil, owed = owed and #owed or 0,
       name = (st.names[k] or req.nick), isNew = isNew, visits = h and h.visits or 0,
       last = h and h.last, tin = h and h.tin or 0, tout = h and h.tout or 0 }
 
   elseif op == "begin" then
-    if st.open[tx] then local o = st.open[tx]; return { ok = true, units = o.units, hold = o.hold, bal = self:bal(o.nick), repeated = true } end
+    if st.open[tx] then local o = st.open[tx]; return { ok = true, units = o.units, hold = o.hold, bal = self:bal(o.nick, o.cur), cur = o.cur or "1", repeated = true } end
     local nick, kind = req.nick, req.kind
     nick = self:canon(nick, req.nick); if not nick then return { ok = false, err = "плохой ник" } end
     if kind ~= "buy" and kind ~= "dep" and kind ~= "sell" and kind ~= "barter" then return { ok = false, err = "плохой тип" } end
@@ -374,8 +415,9 @@ function B:op(req, ctx)
     local per = L.int(req.per, 1, 100000)
     if not units or not price or not per then return { ok = false, err = "плохие числа" } end
     if self:openOf(nick) then return { ok = false, err = "busy" } end
-    local bal = self:bal(nick)
-    local o = { nick = nick, kind = kind, units = units, price = price, per = per, hold = 0, term = ctx.from, t = L.uptime(), info = type(req.info) == "string" and req.info:sub(1, 60) or nil }
+    local cur = curKey(req.cur)
+    local bal = self:bal(nick, cur)
+    local o = { nick = nick, kind = kind, units = units, price = price, per = per, hold = 0, term = ctx.from, t = L.uptime(), cur = cur, info = type(req.info) == "string" and req.info:sub(1, 60) or nil }
     if kind == "buy" then
       local afford = price == 0 and units or math.floor(bal * per / price)
       if afford < units then units = afford end
@@ -397,17 +439,18 @@ function B:op(req, ctx)
         st.lim[req.lkey] = used + units
       end
     end
-    st.acc[nick] = bal - o.hold
+    setCur(st, nick, cur, bal - o.hold)
     st.open[tx] = o
     self:save(req)
-    return { ok = true, units = o.units, hold = o.hold, bal = st.acc[nick] }
+    return { ok = true, units = o.units, hold = o.hold, bal = self:bal(nick, cur), cur = cur }
 
   elseif op == "commit" then
     local o = st.open[tx]
     if not o then return self:finish(tx, { ok = true, unknown = true, used = 0 }) end
     local used = L.int(req.used, 0, o.units)
     if not used then return { ok = false, err = "плохое количество" } end
-    local bal = self:bal(o.nick)
+    local cur = curKey(o.cur)
+    local bal = self:bal(o.nick, cur)
     local amount = 0
     if o.kind == "buy" then
       amount = cost(used, o.price, o.per)
@@ -418,14 +461,14 @@ function B:op(req, ctx)
       bal = bal + amount
     end
     if o.lkey then st.lim[o.lkey] = math.max(0, (st.lim[o.lkey] or 0) - (o.units - used)) end
-    st.acc[o.nick] = bal
+    setCur(st, o.nick, cur, bal)
     st.open[tx] = nil
     if o.kind == "dep" or o.kind == "sell" then self:touchHist(o.nick, { tin = amount })
     elseif o.kind == "buy" then self:touchHist(o.nick, { tout = amount }) end
     local typ = o.kind == "buy" and (o.info == "wd" and "wd" or "buy") or o.kind
     if typ == "sell" and o.info == "barter" then typ = "barter" end
-    L.emit(typ, { nick = o.nick, qty = used, sum = (o.kind == "buy" and -amount or amount), item = o.info, till = o.term, msg = o.info })
-    local res = self:finish(tx, { ok = true, used = used, amount = amount, bal = bal, kind = o.kind })
+    L.emit(typ, { nick = o.nick, qty = used, sum = (o.kind == "buy" and -amount or amount), item = o.info, till = o.term, msg = o.info, cur = cur })
+    local res = self:finish(tx, { ok = true, used = used, amount = amount, bal = bal, kind = o.kind, cur = cur })
     self:save(req)
     L.log("БАНК", o.kind, o.nick, "tx=" .. tx, "шт=" .. used .. "/" .. o.units, "сумма=" .. amount, "баланс=" .. bal, o.info or "")
     return res
@@ -461,7 +504,7 @@ function B:op(req, ctx)
     local out = {}
     for n, b in pairs(st.acc) do
       local h = st.hist[n] or {}
-      out[#out + 1] = { n = st.names[n] or n, key = n, bal = b, visits = h.visits or 0, last = h.last, tin = h.tin or 0, tout = h.tout or 0 }
+      out[#out + 1] = { n = st.names[n] or n, key = n, bal = curBal(b, "1"), bals = balsCopy(b), visits = h.visits or 0, last = h.last, tin = h.tin or 0, tout = h.tout or 0 }
     end
     table.sort(out, function(a, b) return a.bal > b.bal end)
     return { ok = true, list = out }
@@ -469,11 +512,12 @@ function B:op(req, ctx)
     local delta = L.int(req.delta, -L.MAXN, L.MAXN)
     local kn = self:canon(req.nick, req.nick)
     if not kn or not delta then return { ok = false, err = "плохие данные" } end
-    local nb = self:bal(kn) + delta
+    local cur = curKey(req.cur)
+    local nb = self:bal(kn, cur) + delta
     if nb < 0 then nb = 0 end
-    st.acc[kn] = nb
-    L.emit("adjust", { nick = kn, sum = delta, by = ctx.by, msg = (tostring(ctx.by or "") .. " изменил на " .. tostring(delta)) })
-    local res = self:finish(tx, { ok = true, bal = nb })
+    setCur(st, kn, cur, nb)
+    L.emit("adjust", { nick = kn, sum = delta, by = ctx.by, cur = cur, msg = (tostring(ctx.by or "") .. " изменил на " .. tostring(delta)) })
+    local res = self:finish(tx, { ok = true, bal = nb, cur = cur })
     self:save(req); L.log("БАНК: владелец", tostring(ctx.by), "изменил баланс", kn, delta, "->", nb)
     return res
   elseif op == "openlist" then

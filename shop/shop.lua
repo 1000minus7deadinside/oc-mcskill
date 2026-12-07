@@ -17,11 +17,13 @@ local Hud = require("shop_hud")
 local Saver = require("shop_saver")
 local args = { ... }
 local COL = U.C
+local pricesText, allBalsText  -- объявлены заранее: используются в меню владельца выше по файлу
 
 L.mkdir(DIR)
 local LC_PATH, CFG_PATH = DIR .. "local.cfg", DIR .. "shop.cfg"
 local lc = L.load(LC_PATH, nil)
 local cfg = L.load(CFG_PATH, nil) or C.default()
+C.migrate(cfg)
 local ui, net, bank, trade
 local pim, me, modem
 local S = { pairUntil = 0, nextFlush = 0, nextSync = 0, meCache = nil, meSort = "name" }
@@ -197,7 +199,10 @@ local function inputNumber(who, watch, o)
     if hint then ui:text(2, ui.h - 4, ui:cut(hint, kx - 3), COL.bad) end
     ui:keypad(v, kx)
     local bar = { { "ok", "ГОТОВО", COL.ok } }
-    if o.max then bar[#bar + 1] = { "max", "МАКС " .. L.fmt(o.max), COL.sel } end
+    if o.max then bar[#bar + 1] = { "max", (o.maxLabel or "МАКС") .. " " .. L.fmt(o.max), COL.sel } end
+    for _, q in ipairs(o.quick or {}) do
+      if q < (o.max or math.huge) then bar[#bar + 1] = { "q:" .. q, tostring(q), COL.btn } end
+    end
     bar[#bar + 1] = { "back", "ОТМЕНА", COL.bad }
     ui:bar(bar)
   end
@@ -217,11 +222,17 @@ local function inputNumber(who, watch, o)
     end
     if id == "back" or (kind == "timeout") then return nil, id == "back" and "back" or kind end
     if id == "ok" then
-      local n = L.int(v == "" and 0 or v, o.min or 1, o.hard or L.MAXN)
-      if n then return n end
+      local n = L.int(v == "" and 0 or v, o.min or 1, o.rejectOver and (o.hard or L.MAXN) or (o.hard or L.MAXN))
+      if n and o.rejectOver and o.max and n > o.max then
+        hint = o.overMsg and o.overMsg(n) or ("Больше, чем можно: максимум " .. L.fmt(o.max))
+        draw()
+      elseif n then return n
+      else
       hint = "Нужно целое число от " .. L.fmt(o.min or 1) .. (o.hard and (" до " .. L.fmt(o.hard)) or "")
       v = ""; draw()
+      end
     elseif id == "max" then v = tostring(o.max); hint = nil; draw()
+    elseif id and id:sub(1, 2) == "q:" then v = id:sub(3); hint = nil; draw()
     elseif id then
       v = applyKbId(v, id, 12)
       if type(v) == "string" and v:match("^0%d") then v = v:sub(2) end
@@ -386,6 +397,7 @@ function syncCfg()
   local new = L.unser(table.concat(parts))
   if type(new) ~= "table" or type(new.goods) ~= "table" then return false end
   cfg = new
+  C.migrate(cfg)
   saveCfg()
   L.log("НАСТРОЙКИ: получена версия", ver)
   return true
@@ -632,16 +644,40 @@ local function admGoodEdit(who, e)
   while true do
     ui:clear("Товар №" .. e.id, who)
     ui:text(3, 3, e.fp.label, COL.yel)
-    ui:text(3, 5, "Цена: " .. L.fmt(e.price) .. " " .. cfg.unit .. " за " .. L.fmt(e.per) .. " шт.")
-    ui:text(3, 6, "Не продавать последние: " .. L.fmt(e.keep or 0) .. " шт.")
-    ui:text(3, 7, "Лимит за одну покупку: " .. (e.max and L.fmt(e.max) or "нет"))
-    ui:text(3, 8, "ID: " .. e.fp.id .. ":" .. e.fp.dmg, COL.dim)
-    ui:btn("price", 3, 10, 24, 3, "ЦЕНА"); ui:btn("per", 29, 10, 24, 3, "ШТУК В ПАЧКЕ"); ui:btn("keep", 55, 10, 24, 3, "ОСТАВЛЯТЬ")
-    ui:btn("max", 3, 14, 24, 3, "ЛИМИТ ЗА РАЗ"); ui:btn("del", 55, 14, 24, 3, "УДАЛИТЬ", COL.bad)
-    ui:bar({ { "back", "НАЗАД" } })
+    local prices = C.prices(e)
+    ui:text(3, 4, "Цены за " .. L.fmt(e.per) .. " шт. (покупатель выбирает валюту):", COL.text)
+    for i, pr in ipairs(prices) do
+      ui:btn("pr:" .. pr.cur, 3, 4 + i, ui.w - 5, 1, L.fmt(pr.price) .. " " .. C.curName(cfg, pr.cur) .. " (" .. C.curShort(cfg, pr.cur) .. ")", COL.warn)
+    end
+    ui:text(3, 11, "Не продавать последние: " .. L.fmt(e.keep or 0) .. " шт.    Лимит за раз: " .. (e.max and L.fmt(e.max) or "нет"), COL.dim)
+    ui:btn("price", 3, 13, 18, 2, "+ ЦЕНА"); ui:btn("per", 22, 13, 14, 2, "В ПАЧКЕ")
+    ui:btn("keep", 37, 13, 14, 2, "ОСТАВЛЯТЬ"); ui:btn("max", 52, 13, 12, 2, "ЛИМИТ")
+    ui:btn("del", 65, 13, 14, 2, "УДАЛИТЬ", COL.bad)
+    local gbar = { { "back", "НАЗАД" } }
+    if #prices > 1 then table.insert(gbar, 1, { "prdel", "УБРАТЬ ЦЕНУ", COL.bad }) end
+    ui:bar(gbar)
     local id = pick(who, 120)
     if not id or id == "back" then return end
-    if id == "del" then
+    if id == "prdel" then
+      local cur = pickCurrency(who, "Убрать цену в какой валюте?")
+      if cur then
+        local ok, err = cfgOp({ op = "good_price", id = e.id, cur = cur, del = true }, who)
+        if not ok then say(who, "Ошибка", err, COL.bad) end
+      end
+    elseif true then
+    local pc = id and id:match("^pr:(%d+)$")
+    if id == "price" or pc then
+      local cur = pc or pickCurrency(who, "Цена в какой валюте?")
+      if cur then
+        local have
+        for _, pr in ipairs(C.prices(e)) do if pr.cur == tostring(cur) then have = pr.price end end
+        local n = inputNumber(who, false, { title = "Цена", lines = "Цена за пачку " .. e.per .. " шт. в «" .. C.curName(cfg, cur) .. "»", min = 0, def = have })
+        if n then
+          local ok, err = cfgOp({ op = "good_price", id = e.id, cur = cur, price = n }, who)
+          if not ok then say(who, "Ошибка", err, COL.bad) end
+        end
+      end
+    elseif id == "del" then
       ui:clear("Удалить товар?", who); ui:center(8, e.fp.label, COL.yel)
       ui:bar({ { "yes", "ДА, УДАЛИТЬ", COL.bad }, { "no", "НЕТ" } })
       if pick(who, 60) == "yes" then local ok, err = cfgOp({ op = "good_del", id = e.id }, who); if not ok then say(who, "Ошибка", err, COL.bad) end return end
@@ -653,13 +689,15 @@ local function admGoodEdit(who, e)
         if not ok then say(who, "Ошибка", err, COL.bad) else local _, ne = C.find(cfg.goods, e.id); e = ne or e end
       end
     end
+    end
+    local _, ne = C.find(cfg.goods, e.id); e = ne or e
   end
 end
 local function admGoods(who)
   while true do
     local act, i = listScreen(who, false, { title = "ТОВАРЫ НА ПРОДАЖУ", count = #cfg.goods, header = "№   Товар                                   Цена", search = true,
       label = function(k) return cfg.goods[k].fp.label end,
-      row = function(k) local e = cfg.goods[k]; return string.format("%-3d ", e.id) .. ui:pad(e.fp.label, 38) .. " " .. L.fmt(e.price) .. " " .. cfg.unit .. " / " .. e.per .. " шт" end,
+      row = function(k) local e = cfg.goods[k]; return string.format("%-3d ", e.id) .. ui:pad(e.fp.label, 38) .. " " .. pricesText(e) .. " / " .. e.per .. " шт" end,
       extra = { { "add", "+ ДОБАВИТЬ", COL.ok } }, empty = "Товаров нет. Нажмите «+ ДОБАВИТЬ»" })
     if not act then return end
     if act == "row" then admGoodEdit(who, cfg.goods[i])
@@ -676,35 +714,98 @@ local function admGoods(who)
     end
   end
 end
-local function payText(e)
-  if e.pay.kind == "item" then return L.fmt(e.pay.amount) .. " " .. (e.pay.fp.label or "?") end
-  return L.fmt(e.pay.amount) .. " " .. cfg.unit
+local function payOptText(p)
+  if p.kind == "item" then return L.fmt(p.amount) .. " × «" .. (p.fp and p.fp.label or "?") .. "»" end
+  return L.fmt(p.amount) .. " " .. C.curShort(cfg, p.cur or "1") .. " на баланс"
 end
-local function admScEdit(who, e)
+local function payText(e)
+  local t = {}
+  for _, p in ipairs(C.pays(e)) do t[#t + 1] = payOptText(p) end
+  return table.concat(t, " / ")
+end
+-- спросить новый вариант оплаты. Возвращает pay или nil
+local function askPayOption(who, label, lot)
+  ui:clear("Чем платить за " .. lot .. " шт.?", who)
+  ui:btn("bal", 3, 5, 36, 5, "НА БАЛАНС (валюта)", COL.ok); ui:btn("item", 42, 5, 36, 5, "ПРЕДМЕТОМ ИЗ МЭ (бартер)", COL.sel)
+  ui:bar({ { "back", "ОТМЕНА", COL.bad } })
+  local kind = pick(who, 60)
+  if kind == "bal" then
+    local cur = pickCurrency(who, "В какой валюте платить?")
+    if not cur then return nil end
+    local a = inputNumber(who, false, { title = "Оплата", lines = label .. "\n\nСколько " .. C.curShort(cfg, cur) .. " платить за партию " .. lot .. " шт.?" })
+    if a then return { kind = "bal", amount = a, cur = cur } end
+  elseif kind == "item" then
+    local y = pickME(who, "Чем платить (предмет из МЭ)?")
+    local a = y and inputNumber(who, false, { title = "Оплата", lines = "Сколько штук «" .. y.label .. "» давать за партию " .. lot .. " шт.?" })
+    local keep = a and inputNumber(who, false, { title = "Запас", lines = "Сколько «" .. y.label .. "» всегда оставлять в МЭ (не отдавать)? 0 — можно отдать всё", min = 0, def = 0 })
+    if a and keep then return { kind = "item", amount = a, fp = { id = y.id, dmg = y.dmg, label = y.label }, keep = keep } end
+  end
+  return nil
+end
+local function admScOption(who, eid, idx)
   while true do
-    ui:clear("Скупка №" .. e.id, who)
-    ui:text(3, 3, "Берём: " .. e.fp.label, COL.yel)
-    ui:text(3, 4, "За партию " .. L.fmt(e.lot) .. " шт. платим: " .. payText(e))
-    ui:text(3, 5, "Лимит скупки всего: " .. (e.maxTotal > 0 and L.fmt(e.maxTotal) or "нет"))
-    ui:text(3, 6, "Не скупать, если в МЭ уже есть: " .. (e.stopAt > 0 and L.fmt(e.stopAt) or "без ограничения"))
-    if e.pay.kind == "item" then ui:text(3, 7, "Оставлять в МЭ оплаты минимум: " .. L.fmt(e.pay.keep or 0)) end
-    ui:btn("lot", 3, 10, 24, 3, "ПАРТИЯ (ШТ)"); ui:btn("amount", 29, 10, 24, 3, "ОПЛАТА ЗА ПАРТИЮ"); ui:btn("maxTotal", 55, 10, 24, 3, "ЛИМИТ ВСЕГО")
-    ui:btn("stopAt", 3, 14, 24, 3, "ПОТОЛОК В МЭ")
-    if e.pay.kind == "item" then ui:btn("keep", 29, 14, 24, 3, "ЗАПАС ОПЛАТЫ") end
-    ui:btn("del", 55, 14, 24, 3, "УДАЛИТЬ", COL.bad)
-    ui:bar({ { "back", "НАЗАД" } })
+    local _, e = C.find(cfg.scupka, eid); if not e then return end
+    local p = C.pays(e)[idx]; if not p then return end
+    ui:clear("Вариант оплаты " .. idx, who)
+    ui:text(3, 3, "За партию " .. L.fmt(e.lot) .. " шт. «" .. e.fp.label .. "»: " .. payOptText(p), COL.yel)
+    if p.kind == "item" then ui:text(3, 4, "Оставлять в МЭ оплаты минимум: " .. L.fmt(p.keep or 0)) end
+    ui:btn("amount", 3, 8, 24, 4, "СКОЛЬКО ПЛАТИМ", COL.btn)
+    if p.kind == "item" then ui:btn("keep", 29, 8, 24, 4, "ЗАПАС ОПЛАТЫ", COL.btn) end
+    ui:bar({ { "del", "УДАЛИТЬ ВАРИАНТ", COL.bad }, { "back", "НАЗАД" } })
     local id = pick(who, 120)
     if not id or id == "back" then return end
     if id == "del" then
+      local ok, err = cfgOp({ op = "sc_opt_del", id = eid, idx = idx }, who)
+      if ok then return end
+      say(who, "Нельзя", err, COL.bad, 6)
+    elseif id == "amount" or id == "keep" then
+      local n = inputNumber(who, false, { title = "Изменить", lines = "Новое значение", min = id == "amount" and 1 or 0, def = p[id] or 0 })
+      if n then
+        local ok, err = cfgOp({ op = "sc_set", id = eid, field = id, value = n, idx = idx }, who)
+        if not ok then say(who, "Ошибка", err, COL.bad) end
+      end
+    end
+  end
+end
+local function admScEdit(who, e)
+  local eid = e.id
+  while true do
+    local _, ne = C.find(cfg.scupka, eid); if not ne then return end
+    e = ne
+    local pays = C.pays(e)
+    ui:clear("Скупка №" .. e.id, who)
+    ui:text(3, 2, "Берём: " .. e.fp.label .. "    партия " .. L.fmt(e.lot) .. " шт.", COL.yel)
+    ui:text(3, 3, "Лимит всего: " .. (e.maxTotal > 0 and L.fmt(e.maxTotal) or "нет") .. "    потолок в МЭ: " .. (e.stopAt > 0 and L.fmt(e.stopAt) or "нет"), COL.dim)
+    ui:text(3, 5, "Варианты оплаты за партию (покупатель выбирает один):", COL.text)
+    for i, p in ipairs(pays) do
+      ui:btn("opt:" .. i, 3, 5 + i, ui.w - 5, 1, i .. ") " .. payOptText(p) .. (p.kind == "item" and ("   запас " .. L.fmt(p.keep or 0)) or ""), COL.warn)
+    end
+    local by = 13
+    ui:btn("lot", 3, by, 18, 3, "ПАРТИЯ"); ui:btn("maxTotal", 22, by, 18, 3, "ЛИМИТ ВСЕГО"); ui:btn("stopAt", 41, by, 18, 3, "ПОТОЛОК В МЭ")
+    ui:btn("del", 60, by, 18, 3, "УДАЛИТЬ", COL.bad)
+    local bar = { { "back", "НАЗАД" } }
+    if #pays < C.MAX_OPTS then table.insert(bar, 1, { "addopt", "ДОБАВИТЬ ВАРИАНТ", COL.ok }) end
+    ui:bar(bar)
+    local id = pick(who, 120)
+    if not id or id == "back" then return end
+    local oi = tonumber(id:match("^opt:(%d+)$"))
+    if oi then admScOption(who, eid, oi)
+    elseif id == "addopt" then
+      local pay = askPayOption(who, e.fp.label, e.lot)
+      if pay then
+        local ok, err = cfgOp({ op = "sc_opt_add", id = eid, pay = pay }, who)
+        if not ok then say(who, "Ошибка", err, COL.bad, 6) end
+      end
+    elseif id == "del" then
       ui:clear("Удалить из скупки?", who); ui:center(8, e.fp.label, COL.yel)
       ui:bar({ { "yes", "ДА, УДАЛИТЬ", COL.bad }, { "no", "НЕТ" } })
-      if pick(who, 60) == "yes" then cfgOp({ op = "sc_del", id = e.id }, who); return end
+      if pick(who, 60) == "yes" then cfgOp({ op = "sc_del", id = eid }, who); return end
     else
-      local cur = { lot = e.lot, amount = e.pay.amount, maxTotal = e.maxTotal, stopAt = e.stopAt, keep = e.pay.keep or 0 }
-      local n = inputNumber(who, false, { title = "Изменить", lines = "Новое значение (0 — без ограничения, где можно)", min = (id == "lot" or id == "amount") and 1 or 0, def = cur[id] })
+      local cur = { lot = e.lot, maxTotal = e.maxTotal, stopAt = e.stopAt }
+      local n = inputNumber(who, false, { title = "Изменить", lines = "Новое значение (0 — без ограничения, где можно)", min = id == "lot" and 1 or 0, def = cur[id] })
       if n then
-        local ok, err = cfgOp({ op = "sc_set", id = e.id, field = id, value = n }, who)
-        if not ok then say(who, "Ошибка", err, COL.bad) else local _, ne = C.find(cfg.scupka, e.id); e = ne or e end
+        local ok, err = cfgOp({ op = "sc_set", id = eid, field = id, value = n }, who)
+        if not ok then say(who, "Ошибка", err, COL.bad) end
       end
     end
   end
@@ -741,23 +842,7 @@ local function admScupka(who)
       if it and it.tag and not it.nbt then say(who, "Нельзя", "У предмета есть NBT — такие не скупаем (подделки).", COL.bad); it = nil end
       if it then
         local lot = inputNumber(who, false, { title = "Партия", lines = it.label .. "\n\nСколько штук магазин берёт за одну партию? (например 64)", def = 64, hard = 2304 })
-        local kind
-        if lot then
-          ui:clear("Чем платить за " .. lot .. " шт.?", who)
-          ui:btn("bal", 3, 5, 36, 5, "НА БАЛАНС (" .. cfg.unit .. ")", COL.ok); ui:btn("item", 42, 5, 36, 5, "ПРЕДМЕТОМ ИЗ МЭ (бартер)", COL.sel)
-          ui:bar({ { "back", "ОТМЕНА", COL.bad } })
-          kind = pick(who, 60)
-        end
-        local pay
-        if kind == "bal" then
-          local a = inputNumber(who, false, { title = "Оплата", lines = "Сколько " .. cfg.unit .. " платить за партию " .. lot .. " шт.?" })
-          if a then pay = { kind = "bal", amount = a } end
-        elseif kind == "item" then
-          local y = pickME(who, "Чем платить (предмет из МЭ)?")
-          local a = y and inputNumber(who, false, { title = "Оплата", lines = "Сколько штук «" .. y.label .. "» давать за партию " .. lot .. " шт.?" })
-          local keep = a and inputNumber(who, false, { title = "Запас", lines = "Сколько «" .. y.label .. "» всегда оставлять в МЭ (не отдавать)? 0 — можно отдать всё", min = 0, def = 0 })
-          if a and keep then pay = { kind = "item", amount = a, fp = { id = y.id, dmg = y.dmg, label = y.label }, keep = keep } end
-        end
+        local pay = lot and askPayOption(who, it.label, lot)
         local maxTotal = pay and inputNumber(who, false, { title = "Лимит", lines = "Сколько штук скупить ВСЕГО, потом стоп? 0 — без лимита", min = 0, def = 0 })
         local stopAt = maxTotal and inputNumber(who, false, { title = "Потолок склада", lines = "Не скупать, если в МЭ уже лежит столько штук или больше. 0 — без ограничения", min = 0, def = 0 })
         if stopAt then
@@ -768,23 +853,125 @@ local function admScupka(who)
     end
   end
 end
+-- ввод текста: физическая клавиатура или экранная (РУС/ENG)
+local function inputText(who, o)
+  local v = o.def or ""
+  local lang = "ru"
+  while true do
+    ui:clear(o.title, who)
+    ui:para(2, 2, ui.w - 3, o.lines or "", COL.text)
+    ui:keyboard(v, lang, 3)
+    ui:bar({ { "cancel", "ОТМЕНА", COL.bad } })
+    local kind, a, b = waitEvent(who, 120, false)
+    if kind == "timeout" then return nil end
+    local id
+    if kind == "touch" then id = ui:hit(a, b)
+    elseif kind == "key" then
+      local nv, act = applyChar(v, a, b, o.maxLen or 30)
+      if act == "ok" then id = "kOK" elseif act == "esc" then return nil else v = nv end
+    elseif kind == "clip" then
+      v = unicode.sub(tostring(a or ""), 1, o.maxLen or 30)
+    end
+    if id == "cancel" then return nil end
+    if id then
+      local nv, act = applyKbId(v, id, o.maxLen or 30)
+      if act == "ok" then
+        if unicode.len(v) >= (o.minLen or 1) then return v end
+      elseif act == "lang" then lang = lang == "ru" and "en" or "ru"
+      elseif act ~= "hide" then v = nv end
+    end
+  end
+end
+local function curItemText(c)
+  if not c.fp then return "предмет не задан"
+  end
+  return "«" .. (c.fp.label or "?") .. "» (" .. c.fp.id .. ":" .. c.fp.dmg .. ")"
+end
+local function admCurrencyOne(who, cid)
+  while true do
+    local c = C.cur(cfg, cid); if not c then return end
+    ui:clear("ВАЛЮТА: " .. c.name, who)
+    ui:text(3, 3, "Название: " .. c.name, COL.yel)
+    ui:text(3, 4, "Коротко: " .. (c.short or ""), COL.yel)
+    ui:text(3, 5, "Вносится предметом: " .. curItemText(c))
+    ui:btn("name", 3, 8, 24, 4, "НАЗВАНИЕ", COL.btn)
+    ui:btn("short", 29, 8, 24, 4, "КОРОТКО", COL.btn)
+    ui:btn("item", 55, 8, 24, 4, "ПРЕДМЕТ", COL.ok)
+    local bar = { { "back", "НАЗАД" } }
+    if c.id ~= "1" then table.insert(bar, 1, { "del", "УДАЛИТЬ ВАЛЮТУ", COL.bad }) end
+    ui:bar(bar)
+    local id = pick(who, 120)
+    if not id or id == "back" then return end
+    if id == "name" or id == "short" then
+      local t = inputText(who, { title = id == "name" and "Название валюты" or "Короткое обозначение",
+        def = id == "name" and c.name or c.short, maxLen = id == "name" and 30 or 12,
+        lines = id == "name" and "Как валюта называется для покупателей. Например: Эмы"
+          or "Коротко, рядом с числом. Например: эм" })
+      if t and t ~= "" then
+        local ok, err = cfgOp(id == "name" and { op = "cur_set", id = c.id, name = t } or { op = "cur_set", id = c.id, short = t }, who)
+        if not ok then say(who, "Ошибка", err, COL.bad, 6) end
+      end
+    elseif id == "item" then
+      local it, fromPim
+      ui:clear("Предмет валюты", who)
+      ui:para(3, 3, ui.w - 6, "Лучше взять из слота 1 PIM: шоп запомнит точное имя и NBT, подделки и переименованные предметы не пройдут.")
+      ui:btn("inv", 3, 8, 36, 5, "ВЗЯТЬ ИЗ СЛОТА 1 (лучше)", COL.ok); ui:btn("me", 42, 8, 36, 5, "ВЫБРАТЬ ИЗ МЭ", COL.btn)
+      ui:bar({ { "back", "НАЗАД" } })
+      local q = pick(who, 60)
+      if q == "inv" then it = itemFromSlot1(who); fromPim = true elseif q == "me" then it = pickME(who, "Какой предмет вносить?") end
+      if it then
+        local ok, err = cfgOp({ op = "cur_set", id = c.id, fp = { id = it.id, dmg = it.dmg, nbt = it.nbt, label = it.label }, fromPim = fromPim }, who)
+        if not ok then say(who, "Ошибка", err, COL.bad, 6) end
+      end
+    elseif id == "del" then
+      ui:clear("Удалить валюту?", who)
+      ui:center(6, "Удалить «" .. c.name .. "»? Балансы игроков в этой валюте останутся в банке.", COL.warn)
+      ui:bar({ { "yes", "УДАЛИТЬ", COL.bad }, { "no", "НАЗАД" } })
+      if pick(who, 60) == "yes" then
+        local ok, err = cfgOp({ op = "cur_del", id = c.id }, who)
+        if ok then return end
+        say(who, "Нельзя", err, COL.bad, 8)
+      end
+    end
+  end
+end
+-- ВАЛЮТЫ: список валют + вывод денег покупателям
 local function admMoney(who)
-  ui:clear("ДЕНЬГИ", who)
-  if cfg.money then
-    ui:text(3, 3, "Сейчас: " .. cfg.money.fp.label .. "  (" .. cfg.money.fp.id .. ":" .. cfg.money.fp.dmg .. ")", COL.yel)
-    ui:text(3, 4, "1 шт. = " .. cfg.money.value .. " " .. cfg.unit .. (cfg.money.fp.nbt and "   NBT: да" or ""))
-  else ui:text(3, 3, "Деньги ещё не заданы — покупатели не смогут вносить деньги.", COL.bad) end
-  ui:btn("inv", 3, 7, 36, 5, "ВЗЯТЬ ИЗ СЛОТА 1 (лучше)", COL.ok); ui:btn("me", 42, 7, 36, 5, "ВЫБРАТЬ ИЗ МЭ", COL.btn)
-  ui:para(3, 14, ui.w - 6, "Лучше брать из слота 1: так шоп запомнит точное имя и NBT, и подделки не пройдут.", COL.dim)
-  ui:bar({ { "back", "НАЗАД" } })
-  local id = pick(who, 60)
-  local it, fromPim
-  if id == "inv" then it = itemFromSlot1(who); fromPim = true elseif id == "me" then it = pickME(who, "Какой предмет — Деньги?") end
-  if not it then return end
-  local v = inputNumber(who, false, { title = "Ценность", lines = "Сколько " .. cfg.unit .. " стоит 1 шт. «" .. it.label .. "»? (обычно 1)", def = 1 })
-  if v then
-    local ok, err = cfgOp({ op = "money_set", fp = { id = it.id, dmg = it.dmg, nbt = it.nbt, label = it.label }, value = v, fromPim = fromPim }, who)
-    say(who, ok and "Готово" or "Ошибка", ok and ("Деньги: " .. it.label .. ", 1 шт. = " .. v .. " " .. cfg.unit) or err, ok and COL.ok or COL.bad, 6)
+  while true do
+    C.migrate(cfg)
+    local list = cfg.currencies or {}
+    ui:clear("ВАЛЮТЫ", who)
+    local y = 3
+    for i, c in ipairs(list) do
+      ui:btn("cur:" .. c.id, 3, y, ui.w - 5, 2, c.name .. "  (" .. (c.short or "") .. ")   —   " .. curItemText(c) .. (i == 1 and "   основная" or ""), COL.warn)
+      y = y + 3
+    end
+    ui:text(3, y, "1 предмет = 1 единица валюты. Предмет «Деньги» — это физические эмы.", COL.dim)
+    local bar = { { "back", "НАЗАД" } }
+    if #list < C.MAX_CUR then table.insert(bar, 1, { "add", "ДОБАВИТЬ ВАЛЮТУ", COL.ok }) end
+    table.insert(bar, #bar, { "wd", "ВЫВОД ДЕНЕГ: " .. (cfg.withdraw and "ВКЛ" or "ВЫКЛ"), cfg.withdraw and COL.ok or COL.btn2 })
+    ui:bar(bar)
+    local id = pick(who, 120)
+    if not id or id == "back" then return end
+    if id == "add" then
+      local it
+      ui:clear("Новая валюта", who)
+      ui:para(3, 3, ui.w - 6, "Выберите предмет, который покупатели будут вносить. Лучше из слота 1 PIM.")
+      ui:btn("inv", 3, 8, 36, 5, "ВЗЯТЬ ИЗ СЛОТА 1 (лучше)", COL.ok); ui:btn("me", 42, 8, 36, 5, "ВЫБРАТЬ ИЗ МЭ", COL.btn)
+      ui:bar({ { "back", "НАЗАД" } })
+      local q = pick(who, 60)
+      if q == "inv" then it = itemFromSlot1(who) elseif q == "me" then it = pickME(who, "Какой предмет — валюта?") end
+      if it then
+        local before = #cfg.currencies
+        local ok, err = cfgOp({ op = "cur_add", fp = { id = it.id, dmg = it.dmg, nbt = it.nbt, label = it.label } }, who)
+        if not ok then say(who, "Ошибка", err, COL.bad, 6)
+        elseif cfg.currencies[before + 1] then admCurrencyOne(who, cfg.currencies[before + 1].id) end
+      end
+    elseif id == "wd" then
+      cfgOp({ op = "set", key = "withdraw", value = not cfg.withdraw }, who)
+    elseif id:sub(1, 4) == "cur:" then
+      admCurrencyOne(who, id:sub(5))
+    end
   end
 end
 local function admAccounts(who)
@@ -798,22 +985,40 @@ local function admAccounts(who)
       local name, bal = e.n or e[1], e.bal or e[2]
       local extra = ""
       if e.visits then extra = "   визитов " .. L.fmt(e.visits) .. (e.last and ("  был " .. e.last) or "") .. "  +"..L.fmt(e.tin or 0).." / −"..L.fmt(e.tout or 0) end
-      return ui:pad(name, 18) .. " " .. L.fmt(bal) .. " " .. cfg.unit .. extra
+      local parts = {}
+      for _, c in ipairs(cfg.currencies or {}) do parts[#parts + 1] = L.fmt(curBalOf(e.bals, c.id)) .. " " .. (c.short or c.name) end
+      if #parts == 0 then parts[1] = L.fmt(bal) .. " " .. cfg.unit end
+      return ui:pad(name, 18) .. " " .. table.concat(parts, "  ") .. extra
     end })
   if act ~= "row" then return end
   local e = list[i]
   local nick = e.key or e.n or e[1]
-  ui:clear("Баланс " .. (e.n or nick), who)
-  ui:center(5, L.fmt(e.bal or e[2]) .. " " .. cfg.unit, COL.yel)
-  if e.visits then ui:center(6, "Визитов: " .. L.fmt(e.visits) .. (e.last and ("   последний: " .. e.last) or ""), COL.dim) end
-  ui:btn("plus", 3, 8, 36, 5, "+ НАЧИСЛИТЬ", COL.ok); ui:btn("minus", 42, 8, 36, 5, "− СПИСАТЬ", COL.bad)
-  ui:bar({ { "back", "НАЗАД" } })
-  local id = pick(who, 60)
-  if id == "plus" or id == "minus" then
-    local n = inputNumber(who, false, { title = id == "plus" and "Начислить" or "Списать", lines = "Сколько " .. cfg.unit .. "? Записывается в журнал." })
-    if n then
-      local rr = bankCall({ op = "adjust", tx = L.newId(), nick = nick, delta = id == "plus" and n or -n, by = who })
-      say(who, "Баланс", rr and rr.ok and ("Теперь " .. L.fmt(rr.bal) .. " " .. cfg.unit) or ("Ошибка: " .. tostring(rr and rr.err)), nil, 5)
+  while true do
+    ui:clear("Баланс " .. (e.n or nick), who)
+    local y = 3
+    for _, c in ipairs(cfg.currencies or {}) do
+      ui:text(4, y, (c.name or "") .. ": " .. L.fmt(curBalOf(e.bals, c.id)) .. " " .. (c.short or ""), COL.yel)
+      y = y + 1
+    end
+    if e.visits then ui:text(4, y + 1, "Визитов: " .. L.fmt(e.visits) .. (e.last and ("   последний: " .. e.last) or ""), COL.dim) end
+    ui:btn("plus", 3, 12, 36, 3, "+ НАЧИСЛИТЬ", COL.ok); ui:btn("minus", 42, 12, 36, 3, "− СПИСАТЬ", COL.bad)
+    ui:bar({ { "back", "НАЗАД" } })
+    local id = pick(who, 60)
+    if not id or id == "back" then return end
+    if id == "plus" or id == "minus" then
+      local cur = pickCurrency(who, "Какая валюта?")
+      if cur then
+        local n = inputNumber(who, false, { title = id == "plus" and "Начислить" or "Списать", lines = "Сколько " .. C.curShort(cfg, cur) .. "? Записывается в журнал." })
+        if n then
+          local rr = bankCall({ op = "adjust", tx = L.newId(), nick = nick, delta = id == "plus" and n or -n, by = who, cur = cur })
+          if rr and rr.ok then
+            e.bals = e.bals or {}
+            e.bals[tostring(cur)] = rr.bal
+            if tostring(cur) == "1" then e.bal = rr.bal end
+          end
+          say(who, "Баланс", rr and rr.ok and ("Теперь " .. L.fmt(rr.bal) .. " " .. C.curShort(cfg, cur)) or ("Ошибка: " .. tostring(rr and rr.err)), nil, 5)
+        end
+      end
     end
   end
 end
@@ -886,9 +1091,9 @@ local function admSettings(who)
   while true do
     ui:clear("НАСТРОЙКИ", who)
     ui:text(3, 3, "Максимум штук за одну операцию: " .. L.fmt(cfg.cap))
-    ui:text(3, 4, "Строгая сверка с МЭ: " .. (cfg.strictME and "ВКЛ (рекомендуется)" or "выкл"))
+    ui:text(3, 4, "Деньги можно сразу забирать из МЭ — балансы игроков не пострадают.", COL.dim)
     ui:text(3, 5, "Владельцы: " .. table.concat(cfg.owners, ", "), COL.yel)
-    ui:btn("cap", 3, 8, 24, 3, "ЛИМИТ ЗА РАЗ"); ui:btn("strict", 29, 8, 24, 3, "СВЕРКА С МЭ"); ui:btn("own", 55, 8, 24, 3, "+ ВЛАДЕЛЕЦ", COL.ok)
+    ui:btn("cap", 3, 8, 24, 3, "ЛИМИТ ЗА РАЗ"); ui:btn("own", 55, 8, 24, 3, "+ ВЛАДЕЛЕЦ", COL.ok)
     ui:btn("unown", 55, 12, 24, 3, "− ВЛАДЕЛЕЦ", COL.bad)
     if lc.role ~= "main" or true then ui:btn("exit", 3, 12, 24, 3, "ВЫЙТИ В OpenOS", COL.btn2) end
     ui:bar({ { "back", "НАЗАД" } })
@@ -897,7 +1102,6 @@ local function admSettings(who)
     if id == "cap" then
       local n = inputNumber(who, false, { title = "Лимит", lines = "Сколько штук максимум за одну покупку/продажу (2304 = 36 стаков)", def = cfg.cap, hard = 100000 })
       if n then cfgOp({ op = "set", key = "cap", value = n }, who) end
-    elseif id == "strict" then cfgOp({ op = "set", key = "strictME", value = not cfg.strictME }, who)
     elseif id == "own" then
       ui:clear("Новый владелец", who); ui:para(3, 4, ui.w - 6, "Пусть новый владелец коснётся экрана в течение 60 секунд.")
       local _, _, nick = waitTouch(nil, 60)
@@ -922,7 +1126,7 @@ local function adminMenu(who)
   while true do
     ui:clear("МЕНЮ ВЛАДЕЛЬЦА — " .. cfg.name, who)
     local bw = math.floor((ui.w - 4) / 3)
-    local items = { { "goods", "ТОВАРЫ (продажа)", COL.ok }, { "sc", "СКУПКА", COL.ok }, { "money", "ДЕНЬГИ", COL.warn },
+    local items = { { "goods", "ТОВАРЫ (продажа)", COL.ok }, { "sc", "СКУПКА", COL.ok }, { "money", "ВАЛЮТЫ", COL.warn },
       { "acc", "БАЛАНСЫ", COL.btn }, { "net", "ПК СЕТИ", COL.btn }, { "set", "НАСТРОЙКИ", COL.btn },
       { "log", "ЖУРНАЛ", COL.btn2 }, { "stuck", "ЗАВИСШИЕ ОПЕРАЦИИ", COL.btn2 }, { "hud", "ОЧКИ", COL.sel },
       { "saver", "ЗАСТАВКА", COL.sel } }
@@ -944,16 +1148,93 @@ end
 ---------------------------------------------------------------- покупатель
 local function getBal(nick)
   local r = bankCall({ op = "bal", nick = nick })
-  if r and r.ok then return r.bal, r.owed or 0 end
+  if r and r.ok then return r.bal, r.owed or 0, r.bals or { ["1"] = r.bal } end
+  return nil
+end
+local function curBalOf(bals, id) return (bals and (bals[tostring(id)] or 0)) or 0 end
+function pricesText(e)
+  local t = {}
+  for _, pr in ipairs(C.prices(e)) do t[#t + 1] = L.fmt(pr.price) .. " " .. C.curShort(cfg, pr.cur) end
+  return table.concat(t, " / ")
+end
+-- выбор валюты кнопками (для владельца). Возвращает id валюты или nil.
+local function pickCurrency(who, title, watch)
+  local list = cfg.currencies or {}
+  if #list <= 1 then return list[1] and list[1].id or "1" end
+  ui:clear(title, who)
+  local n = #list
+  local cols = n <= 3 and 1 or 2
+  local bw = math.floor((ui.w - 2 - (cols - 1)) / cols)
+  local bh = math.max(3, math.min(5, math.floor((ui.h - 6) / math.ceil(n / cols))))
+  for i, c in ipairs(list) do
+    local col, row = (i - 1) % cols, math.floor((i - 1) / cols)
+    ui:btn("c:" .. c.id, 2 + col * (bw + 1), 3 + row * (bh + 1), bw, bh, c.name .. " (" .. (c.short or "") .. ")", COL.btn)
+  end
+  ui:bar({ { "back", "НАЗАД" } })
+  local id = pick(who, 120, watch)
+  if id and id:sub(1, 2) == "c:" then return id:sub(3) end
   return nil
 end
 local function result(nick, r) say(nick, r.ok and "ГОТОВО" or "НЕ ПОЛУЧИЛОСЬ", r.msg, r.ok and COL.ok or COL.bad, 10, true) end
-local function custBuyItem(nick, e, bal)
-  local max, why, stock = trade:buyLimit(nick, e, bal)
+-- выбор валюты оплаты покупки: активны только валюты, где хватает баланса
+local function choosePayCurrency(nick, e, packs, bals)
+  local prices = C.prices(e)
+  if #prices == 1 then
+    local pr = prices[1]
+    local have = curBalOf(bals, pr.cur)
+    local cost = packs * pr.price
+    if have < cost then say(nick, "Не хватает", "Нужно " .. L.fmt(cost) .. " " .. C.curShort(cfg, pr.cur) .. ", у вас " .. L.fmt(have) .. ". Не хватает " .. L.fmt(cost - have) .. ".", COL.bad, 8, true); return nil end
+    return pr
+  end
+  while true do
+    ui:clear("Чем платить?", nick)
+    ui:text(3, 2, e.fp.label .. " — " .. L.fmt(packs * e.per) .. " шт.", COL.yel)
+    local n = #prices
+    local cols = n <= 3 and 1 or 2
+    local bw = math.floor((ui.w - 2 - (cols - 1)) / cols)
+    local rows = math.ceil(n / cols)
+    local bh = math.max(3, math.min(6, math.floor((ui.h - 7) / rows)))
+    local any = false
+    for i, pr in ipairs(prices) do
+      local col, row = (i - 1) % cols, math.floor((i - 1) / cols)
+      local cost = packs * pr.price
+      local have = curBalOf(bals, pr.cur)
+      local label = L.fmt(cost) .. " " .. C.curShort(cfg, pr.cur)
+      if have >= cost then
+        ui:btn("pc:" .. i, 2 + col * (bw + 1), 4 + row * (bh + 1), bw, bh, label, COL.ok); any = true
+      else
+        ui:btn("no:" .. i, 2 + col * (bw + 1), 4 + row * (bh + 1), bw, bh, label .. "  — не хватает " .. L.fmt(cost - have), COL.btn2)
+      end
+    end
+    ui:bar({ { "back", "НАЗАД", COL.bad } })
+    local id = pick(nick, 60, true)
+    if not id or id == "back" then return nil end
+    local k = tonumber(id:match("^pc:(%d+)$"))
+    if k then return prices[k] end
+    local bad = tonumber(id:match("^no:(%d+)$"))
+    if bad then
+      local pr = prices[bad]
+      say(nick, "Не хватает", "Не хватает " .. L.fmt(packs * pr.price - curBalOf(bals, pr.cur)) .. " " .. C.curShort(cfg, pr.cur) .. (any and ". Выберите другую валюту." or "."), COL.warn, 6, true)
+    end
+  end
+end
+local function custBuyItem(nick, e, bal, bals)
+  bals = bals or { ["1"] = bal }
+  -- максимум пачек по складу/месту/лимиту; по деньгам — лучшая из валют
+  local bestMoney = 0
+  for _, pr in ipairs(C.prices(e)) do
+    local m = pr.price > 0 and math.floor(curBalOf(bals, pr.cur) / pr.price) or math.huge
+    if m > bestMoney then bestMoney = m end
+  end
+  local eNoMoney = {}
+  for k, v in pairs(e) do eNoMoney[k] = v end
+  eNoMoney.price = 0
+  local max, why, stock = trade:buyLimit(nick, eNoMoney, L.MAXN)
+  if bestMoney < max then max = bestMoney; why = "не хватает баланса ни в одной валюте" end
   if max < 1 then say(nick, e.fp.label, "Сейчас купить нельзя: " .. why, COL.bad, 10, true); return end
   local n = inputNumber(nick, true, { title = "Купить: " .. e.fp.label, max = max * e.per, hard = trade.cap,
-    lines = "Цена: " .. L.fmt(e.price) .. " " .. cfg.unit .. " за " .. e.per .. " шт.\nВ наличии: " .. L.fmt(stock) .. " шт.\nВаш баланс: " .. L.fmt(bal) .. " " .. cfg.unit ..
-    "\n\nМожно купить максимум " .. L.fmt(max * e.per) .. " шт. (" .. why .. ")" .. (e.per > 1 and ("\n\nКоличество кратно " .. e.per) or "") .. "\n\nВведите сколько штук купить:" })
+    lines = "Цена: " .. pricesText(e) .. " за " .. e.per .. " шт.\nВ наличии: " .. L.fmt(stock) .. " шт.\n" ..
+    "\nМожно купить максимум " .. L.fmt(max * e.per) .. " шт. (" .. why .. ")" .. (e.per > 1 and ("\n\nКоличество кратно " .. e.per) or "") .. "\n\nВведите сколько штук купить:" })
   if not n then return end
   local packs = math.floor(n / e.per)
   if packs > max then
@@ -964,24 +1245,73 @@ local function custBuyItem(nick, e, bal)
     packs = max
   end
   if packs < 1 then say(nick, "Мало", "Минимум " .. e.per .. " шт.", COL.warn, 6, true); return end
-  local cost = packs * e.price
+  local pr = choosePayCurrency(nick, e, packs, bals)
+  if not pr then return end
+  local cost = packs * pr.price
+  local short = C.curShort(cfg, pr.cur)
   ui:clear("Подтвердите покупку", nick)
-  ui:para(3, 4, ui.w - 6, e.fp.label .. "\n" .. L.fmt(packs * e.per) .. " шт. за " .. L.fmt(cost) .. " " .. cfg.unit, COL.yel)
+  ui:para(3, 4, ui.w - 6, e.fp.label .. "\n" .. L.fmt(packs * e.per) .. " шт. за " .. L.fmt(cost) .. " " .. short, COL.yel)
   ui:bar({ { "yes", "КУПИТЬ", COL.ok }, { "no", "ОТМЕНА", COL.bad } })
   if pick(nick, 60, true, { confirm = true }) ~= "yes" then return end
   ui:clear("Выдаю…", nick); ui:center(10, "Не сходите с PIM", COL.yel)
-  result(nick, trade:buy(nick, e, packs, bal))
+  local be = {}
+  for k, v in pairs(e) do be[k] = v end
+  be.price = pr.price; be.cur = pr.cur
+  result(nick, trade:buy(nick, be, packs, curBalOf(bals, pr.cur)))
 end
 local function custBuy(nick)
   while true do
-    local bal = getBal(nick)
+    local bal, _, bals = getBal(nick)
     if not bal then say(nick, "Нет связи", "Банк магазина не отвечает. Попробуйте позже.", COL.bad, 8, true); return end
-    local act, i = listScreen(nick, true, { title = "КУПИТЬ", right = "Баланс: " .. L.fmt(bal) .. " " .. cfg.unit, count = #cfg.goods, search = true,
+    local act, i = listScreen(nick, true, { title = "КУПИТЬ", right = allBalsText(nick), count = #cfg.goods, search = true,
       header = "Товар                                            Цена", empty = "Пока нечего купить",
       label = function(k) return cfg.goods[k].fp.label end,
-      row = function(k) local e = cfg.goods[k]; return ui:pad(e.fp.label, 46) .. " " .. L.fmt(e.price) .. " " .. cfg.unit .. " за " .. e.per .. " шт." end })
+      row = function(k) local e = cfg.goods[k]; return ui:pad(e.fp.label, 46) .. " " .. pricesText(e) .. " за " .. e.per .. " шт." end })
     if act ~= "row" then return end
-    custBuyItem(nick, cfg.goods[i], bal)
+    custBuyItem(nick, cfg.goods[i], bal, bals)
+  end
+end
+local function rewardText(p, lots)
+  if p.kind == "item" then return L.fmt(lots * p.amount) .. " × «" .. (p.fp and p.fp.label or "?") .. "»" end
+  return L.fmt(lots * p.amount) .. " " .. C.curShort(cfg, p.cur or "1") .. " на баланс"
+end
+-- выбор варианта оплаты скупки. Возвращает idx, снимок условий
+local function chooseSellOption(nick, e, lots)
+  local opts = T.options(e)
+  if #opts == 0 then say(nick, "Скупка", "У этой позиции нет оплаты.", COL.bad, 6, true); return nil end
+  if #opts == 1 then
+    local st = trade:optionStatus(nick, e, lots)[1]
+    if st and not st.ok then
+      say(nick, "Скупка", "Не хватает на складе, макс. " .. L.fmt((st.lots or 0) * e.lot) .. " шт.", COL.warn, 8, true)
+      return nil
+    end
+    return 1, T.snapshot(e, 1)
+  end
+  while true do
+    local status = trade:optionStatus(nick, e, lots)
+    ui:clear("Чем хотите получить оплату?", nick)
+    ui:center(2, "Сдаёте " .. L.fmt(lots * e.lot) .. " шт. «" .. e.fp.label .. "»", COL.yel)
+    local cols = #status <= 3 and 1 or 2
+    local bw = math.floor((ui.w - 2 - (cols - 1)) / cols)
+    local rows = math.ceil(#status / cols)
+    local bh = math.max(3, math.min(5, math.floor((ui.h - 7) / rows)))
+    for i, st in ipairs(status) do
+      local col, row = (i - 1) % cols, math.floor((i - 1) / cols)
+      local txt = rewardText(st.pay, lots)
+      if not st.ok then
+        local mx = (st.lots or 0) * e.lot
+        txt = txt .. "  —  " .. (st.why == "space" and "нет места для оплаты" or ("не хватает на складе, макс. " .. L.fmt(mx)))
+      end
+      ui:btn("so:" .. i, 2 + col * (bw + 1), 4 + row * (bh + 1), bw, bh, txt, st.ok and COL.ok or COL.btn2)
+    end
+    ui:bar({ { "back", "НАЗАД" } })
+    local id, why = pick(nick, 60, true)
+    if why == "left" or id == "back" or not id then return nil end
+    local k = tonumber(id:match("^so:(%d+)$"))
+    if k and status[k] then
+      if status[k].ok then return k, T.snapshot(e, k) end
+      say(nick, "Недоступно", "Этот вариант сейчас недоступен: не хватает на складе.", COL.warn, 5, true)
+    end
   end
 end
 local function custSell(nick)
@@ -1002,25 +1332,70 @@ local function custSell(nick)
         if lots > max then lots = max end
         if lots < 1 then say(nick, "Мало", "Нужно минимум " .. e.lot .. " шт.", COL.warn, 6, true)
         else
-          ui:clear("Подтвердите", nick)
-          ui:para(3, 4, ui.w - 6, "Сдать " .. L.fmt(lots * e.lot) .. " шт. «" .. e.fp.label .. "»\nи получить " .. (e.pay.kind == "item" and (L.fmt(lots * e.pay.amount) .. " " .. e.pay.fp.label) or (L.fmt(lots * e.pay.amount) .. " " .. cfg.unit)), COL.yel)
-          ui:bar({ { "yes", "СДАТЬ", COL.ok }, { "no", "ОТМЕНА", COL.bad } })
-          if pick(nick, 60, true, { confirm = true }) == "yes" then
-            ui:clear("Принимаю…", nick); ui:center(10, "Не сходите с PIM", COL.yel)
-            result(nick, trade:sell(nick, e, lots))
+          local optIdx, shown = chooseSellOption(nick, e, lots)
+          if optIdx then
+            local p = shown
+            ui:clear("Подтвердите", nick)
+            ui:para(3, 4, ui.w - 6, "Сдать " .. L.fmt(lots * e.lot) .. " шт. «" .. e.fp.label .. "»\nи получить " .. rewardText(p, lots), COL.yel)
+            ui:bar({ { "yes", "СДАТЬ", COL.ok }, { "no", "ОТМЕНА", COL.bad } })
+            if pick(nick, 60, true, { confirm = true }) == "yes" then
+              ui:clear("Принимаю…", nick); ui:center(10, "Не сходите с PIM", COL.yel)
+              result(nick, trade:sell(nick, e, lots, nil, optIdx, shown))
+            end
           end
         end
       end
     end
   end
 end
-local function custDeposit(nick, have)
-  local m = cfg.money
-  local n = inputNumber(nick, true, { title = "ВНЕСТИ ДЕНЬГИ", max = math.min(have, trade.cap), hard = trade.cap, def = math.min(have, trade.cap),
-    lines = "У вас " .. L.fmt(have) .. " шт. «" .. m.fp.label .. "».\n1 шт. = " .. m.value .. " " .. cfg.unit .. "\n\nВведите сколько штук внести:" })
+-- валюты, которые можно внести (у валюты задан предмет)
+local function depositCurrencies()
+  local out = {}
+  for _, c in ipairs(cfg.currencies or {}) do if c.fp then out[#out + 1] = c end end
+  return out
+end
+local function countHeld(fp)
+  local st = trade and trade:scan()
+  return st and T.count(st, fp) or 0
+end
+-- «У вас 128 Денег = 128 эм»
+local function heldText(c, have)
+  local item = c.fp and c.fp.label or "?"
+  return "У вас " .. L.fmt(have) .. " «" .. item .. "» = " .. L.fmt(have) .. " " .. (c.short or c.name)
+end
+local function custDepositCurrency(nick, c)
+  local have = countHeld(c.fp)
+  if have < 1 then say(nick, "Нет", "В инвентаре нет «" .. (c.fp.label or "") .. "». Подделки, переименованные и повреждённые не принимаются.", COL.warn, 8, true); return end
+  local n = inputNumber(nick, true, { title = "ВНЕСТИ: " .. c.name, max = math.min(have, trade.cap), maxLabel = "ВСЁ", quick = { 64, 10 },
+    rejectOver = true, hard = L.MAXN,
+    overMsg = function() return "У вас только " .. L.fmt(have) .. ". Больше внести нельзя." end,
+    lines = heldText(c, have) .. "\n\nСколько внести? Введите число или нажмите ВСЁ." })
   if not n then return end
-  ui:clear("Принимаю деньги…", nick); ui:center(10, "Не сходите с PIM", COL.yel)
-  result(nick, trade:deposit(nick, m, n))
+  ui:clear("Подтвердите внесение", nick)
+  ui:center(6, "Внесённую валюту вернуть нельзя.", COL.bad)
+  ui:center(9, "Внести " .. L.fmt(n) .. " «" .. (c.fp.label or "") .. "»?", COL.yel)
+  ui:btn("yes", 6, 13, 32, 5, "ДА, ВНЕСТИ", COL.ok); ui:btn("no", ui.w - 37, 13, 32, 5, "ОТМЕНА", COL.btn2)
+  if pick(nick, 60, true, { confirm = true }) ~= "yes" then return end
+  ui:clear("Принимаю…", nick); ui:center(10, "Не сходите с PIM", COL.yel)
+  result(nick, trade:deposit(nick, { fp = c.fp, value = 1, cur = c.id, name = c.name, short = c.short }, n))
+end
+local function custDeposit(nick)
+  local list = depositCurrencies()
+  if #list == 0 then say(nick, "Нет", "Владелец ещё не настроил валюту для внесения.", COL.bad, 6, true); return end
+  if #list == 1 then return custDepositCurrency(nick, list[1]) end
+  ui:clear("Что вносим?", nick)
+  local cols = #list <= 3 and 1 or 2
+  local bw = math.floor((ui.w - 2 - (cols - 1)) / cols)
+  local bh = math.max(3, math.min(5, math.floor((ui.h - 6) / math.ceil(#list / cols))))
+  for i, c in ipairs(list) do
+    local col, row = (i - 1) % cols, math.floor((i - 1) / cols)
+    local have = countHeld(c.fp)
+    ui:btn("dc:" .. i, 2 + col * (bw + 1), 3 + row * (bh + 1), bw, bh, c.name .. "  (у вас " .. L.fmt(have) .. ")", have > 0 and COL.warn or COL.btn2)
+  end
+  ui:bar({ { "back", "НАЗАД" } })
+  local id = pick(nick, 60, true)
+  local k = id and tonumber(id:match("^dc:(%d+)$"))
+  if k then custDepositCurrency(nick, list[k]) end
 end
 local function custWithdraw(nick, bal)
   local m = cfg.money
@@ -1033,6 +1408,16 @@ local function custWithdraw(nick, bal)
   if n > max then n = max end
   ui:clear("Выдаю деньги…", nick); ui:center(10, "Не сходите с PIM", COL.yel)
   result(nick, trade:buy(nick, e, n, bal))
+end
+-- все балансы игрока: «Эмы: 10  Железо: 2»
+function allBalsText(nick)
+  local _, _, bals = getBal(nick)
+  local parts = {}
+  for _, c in ipairs(cfg.currencies or {}) do
+    parts[#parts + 1] = (c.short or c.name) .. ": " .. L.fmt(curBalOf(bals, c.id))
+  end
+  if #parts == 0 then local b = select(1, getBal(nick)); return L.fmt(b or 0) .. " " .. tostring(cfg.unit) end
+  return table.concat(parts, "   ")
 end
 local function session(nick)
   L.log("ИГРОК встал на PIM:", nick)
@@ -1052,7 +1437,7 @@ local function session(nick)
     local have = 0
     if cfg.money then local st = trade:scan(); have = st and T.count(st, cfg.money.fp) or 0 end
     local hello = (not greet or greet.isNew) and ("Здравствуйте, " .. nick .. "!")
-      or ("С возвращением, " .. (greet.name or nick) .. "! Ваш баланс: " .. L.fmt(greet.bal or bal or 0) .. " " .. cfg.unit)
+      or ("С возвращением, " .. (greet.name or nick) .. "! Ваш баланс — " .. allBalsText(nick))
     -- «у вас 128, хотите внести?»
     if bal and have > 0 and not offered then
       offered = true
@@ -1063,13 +1448,13 @@ local function session(nick)
       local id, why = pick(nick, 30, true)
       if id == "yes" then custDeposit(nick, have) elseif why == "left" then break end
     else
-      ui:clear(cfg.name, nick .. "  |  Баланс: " .. (bal and (L.fmt(bal) .. " " .. cfg.unit) or "нет связи"))
+      ui:clear(cfg.name, nick .. "  |  " .. (bal and ("Баланс — " .. allBalsText(nick)) or "нет связи"))
       if not greeted then ui:center(2, hello, COL.yel); greeted = true end
       if not bal then ui:center(3, "Нет связи с банком магазина — операции с балансом временно недоступны", COL.bad) end
       local bw = math.floor((ui.w - 3) / 2)
       ui:btn("buy", 2, 3, bw, 5, "КУПИТЬ", COL.ok); ui:btn("sell", 3 + bw, 3, bw, 5, "ПРОДАТЬ (СКУПКА)", COL.sel)
       ui:btn("dep", 2, 9, bw, 5, "ВНЕСТИ ДЕНЬГИ" .. (have > 0 and (" (" .. L.fmt(have) .. ")") or ""), COL.warn)
-      ui:btn("wd", 3 + bw, 9, bw, 5, "ВЫВЕСТИ ДЕНЬГИ", COL.btn)
+      if cfg.withdraw then ui:btn("wd", 3 + bw, 9, bw, 5, "ВЫВЕСТИ ДЕНЬГИ", COL.btn) end
       if (owed or 0) > 0 then ui:btn("owed", 2, 15, bw, 3, "ЗАБРАТЬ ДОЛГ (" .. owed .. ")", COL.bad) end
       local bar = { { "bye", "ГОТОВО / ВЫЙТИ", COL.btn2 } }
       if C.isOwner(cfg, nick) then table.insert(bar, 1, { "adm", "⚙ МЕНЮ ВЛАДЕЛЬЦА", COL.head }) end
@@ -1087,9 +1472,7 @@ local function session(nick)
       elseif id == "buy" then custBuy(nick)
       elseif id == "sell" then custSell(nick)
       elseif id == "dep" then
-        if not cfg.money then say(nick, "Нет", "Владелец ещё не настроил деньги.", COL.bad, 6, true)
-        elseif have < 1 then say(nick, "Нет денег", "В инвентаре нет «" .. cfg.money.fp.label .. "». Подделки, переименованные и чужие предметы не принимаются.", COL.warn, 8, true)
-        else custDeposit(nick, have) end
+        custDeposit(nick)
       elseif id == "wd" then
         if not cfg.money then say(nick, "Нет", "Владелец ещё не настроил деньги.", COL.bad, 6, true) else custWithdraw(nick, bal) end
       elseif id == "owed" then
@@ -1581,7 +1964,7 @@ local function start()
     if not setup() then ui:clear(""); return "выход" end
   end
   lc = L.load(LC_PATH, nil) or lc
-  if lc.role == "main" then cfg = L.load(CFG_PATH, nil) or cfg end
+  if lc.role == "main" then cfg = L.load(CFG_PATH, nil) or cfg; C.migrate(cfg) end
   lc.hud = lc.hud or Hud.defaults()
   local warn = {}
   if countComp("pim") > 1 then warn[#warn + 1] = "К ПК подключено несколько PIM — используется первый." end
@@ -1596,6 +1979,7 @@ local function start()
   L.emit = function(typ, fields)
     fields = fields or {}
     if not fields.till then fields.till = (lc.role == "main" and "главный") or (lc.role == "log" and "лог") or "касса" end
+    if fields.cur and not fields.curName and cfg and cfg.currencies then fields.curName = C.curShort(cfg, fields.cur) end
     if not slog then return end
     local ok, err, rec = slog:emit(typ, fields)
     if rec and rec.seq and net and lc.role == "main" then pcall(net.broadcast, net, "logev", rec) end
