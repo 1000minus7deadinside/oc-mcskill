@@ -6,7 +6,8 @@ U.C = { bg = 0x101820, head = 0x1F4E79, text = 0xFFFFFF, dim = 0xA0A0A0, ok = 0x
 function U.new(gpu)
   local self = setmetatable({ gpu = gpu, hits = {} }, U)
   local mw, mh = gpu.maxResolution()
-  local w, h = math.min(mw, 80), math.min(mh, 25)
+  -- большой экран не режем: до 160×50 (3 уровень), на 2 уровне обычно 80×25
+  local w, h = math.min(mw or 80, 160), math.min(mh or 25, 50)
   pcall(gpu.setResolution, w, h)
   self.w, self.h = gpu.getResolution()
   self.small = self.w < 80
@@ -92,4 +93,63 @@ function U:keypad(value, x0, y0)
   end
   return x0
 end
+-- экранная текстовая клавиатура (запас, если нет физической). РУС/ENG, цифры, пробел, ⌫, ОЧИСТИТЬ, ГОТОВО.
+U.KB = {
+  ru = { "йцукенгшщзхъ", "фывапролджэ", "ячсмитьбюё" },
+  en = { "qwertyuiop", "asdfghjkl", "zxcvbnm" },
+  dig = "1234567890"
+}
+function U:kbHeight()
+  return self.h >= 40 and 9 or 7
+end
+-- рисует клавиатуру внизу (над нижней полосой, если barH задан). lang = "ru"|"en"
+function U:keyboard(value, lang, barH)
+  barH = barH or 0
+  lang = (lang == "en") and "en" or "ru"
+  local kh = self:kbHeight()
+  local y0 = self.h - barH - kh + 1
+  self:fill(1, y0, self.w, kh, 0x1A2430)
+  local shown = self:cut(value == "" and "«пишите сюда»" or (value .. "█"), self.w - 4)
+  self:text(2, y0, shown, value == "" and U.C.dim or U.C.grn, 0x1A2430)
+  local rows = { U.KB.dig, U.KB[lang][1], U.KB[lang][2], U.KB[lang][3] }
+  local function rowkeys(s, y, bw)
+    local n = unicode.len(s)
+    local gap = 0
+    local total = n * bw + (n - 1) * gap
+    local x = math.max(1, math.floor((self.w - total) / 2))
+    local i = 1
+    while i <= n do
+      local ch = unicode.sub(s, i, i)
+      self:btn("c:" .. ch, x, y, bw, 1, ch, U.C.btn2)
+      x = x + bw + gap
+      i = i + 1
+    end
+  end
+  local bw = (self.w >= 120) and 5 or (self.w >= 80 and 4 or 3)
+  rowkeys(rows[1], y0 + 1, bw)
+  bw = (self.w >= 120) and 4 or 3
+  rowkeys(rows[2], y0 + 2, bw)
+  rowkeys(rows[3], y0 + 3, bw)
+  rowkeys(rows[4], y0 + 4, bw)
+  local yb = y0 + 5
+  if kh >= 8 then yb = y0 + 6 end
+  local bw2 = math.floor((self.w - 8) / 6)
+  self:btn("kSPC", 2, yb, bw2, 1, "ПРОБЕЛ", U.C.btn)
+  self:btn("kBSP", 3 + bw2, yb, bw2, 1, "⌫", U.C.warn)
+  self:btn("kCLR", 4 + 2 * bw2, yb, bw2, 1, "ОЧИСТИТЬ", U.C.bad)
+  self:btn("kLANG", 5 + 3 * bw2, yb, bw2, 1, lang == "ru" and "РУС→ENG" or "ENG→РУС", U.C.sel)
+  self:btn("kOK", 6 + 4 * bw2, yb, bw2, 1, "ГОТОВО", U.C.ok)
+  self:btn("kHIDE", 7 + 5 * bw2, yb, bw2, 1, "СКРЫТЬ", U.C.btn2)
+  return y0, kh
+end
+-- строка поиска наверху (y=2). Кнопка КЛАВ открывает экранную клавиатуру.
+function U:searchBar(q, y)
+  y = y or 2
+  self:fill(2, y, self.w - 16, 1, 0x000000)
+  local t = (q == "" or not q) and "ПОИСК:  (начните печатать)" or ("ПОИСК: " .. q .. "█")
+  self:text(3, y, self:cut(t, self.w - 20), q ~= "" and U.C.grn or U.C.dim, 0x000000)
+  self:btn("kb", self.w - 14, y, 12, 1, "КЛАВ", U.C.sel)
+  return y
+end
+
 return U

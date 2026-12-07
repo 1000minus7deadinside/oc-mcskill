@@ -8,7 +8,7 @@ N.PROTO = "OCSHOP1"
 -- o: { modem=proxy, port=number, secret=string, peers=function(addr)->bool, statePath=string, pull=function(timeout)->event... }
 function N.new(o)
   local self = setmetatable({ modem = o.modem, port = o.port or 4711, secret = o.secret or "", peers = o.peers,
-    statePath = o.statePath or (L.DIR .. "net.db"), pull = o.pull, pending = {}, rate = {}, dropped = 0 }, N)
+    statePath = o.statePath or (L.DIR .. "net.db"), pull = o.pull, pending = {}, rate = {}, dropped = 0, onDrop = o.onDrop }, N)
   self.addr = self.modem.address
   local st = L.load(self.statePath, {}) or {}
   self.seq = (L.int(st.seq, 0) or 0) + 1000       -- после перезагрузки номер всегда больше прежнего
@@ -19,6 +19,11 @@ function N.new(o)
 end
 function N:saveState() L.save(self.statePath, { seq = self.seq, last = self.last }) end
 function N:close() if self.modem.close then pcall(self.modem.close, self.port) end end
+function N:drop(from, why)
+  self.dropped = (self.dropped or 0) + 1
+  if self.onDrop and why ~= "повтор" then pcall(self.onDrop, from, why) end
+  return nil, why
+end
 
 function N:pack(to, t, body, re)
   self.seq = self.seq + 1
@@ -53,14 +58,14 @@ function N:accept(ev)
   local r = self.rate[from]
   if not r or now - r.t >= 1 then r = { t = now, n = 0 }; self.rate[from] = r end
   r.n = r.n + 1
-  if r.n > 30 then self.dropped = self.dropped + 1; return nil, "флуд" end
-  if not L.eq(L.hmac(self.secret, payload), mac) then self.dropped = self.dropped + 1; return nil, "неверная подпись" end
+  if r.n > 30 then return self:drop(from, "флуд") end
+  if not L.eq(L.hmac(self.secret, payload), mac) then return self:drop(from, "неверная подпись") end
   local m = L.unser(payload)
   if type(m) ~= "table" or type(m.t) ~= "string" or type(m.s) ~= "number" then return nil, "плохое сообщение" end
   if m.to ~= self.addr and m.to ~= "*" then return nil, "не мне" end
-  if self.peers and not self.peers(from, m.t) then self.dropped = self.dropped + 1; return nil, "неизвестный адрес" end
+  if self.peers and not self.peers(from, m.t) then return self:drop(from, "неизвестный адрес") end
   local last = self.last[from] or 0
-  if m.s <= last then self.dropped = self.dropped + 1; return nil, "повтор" end
+  if m.s <= last then return self:drop(from, "повтор") end
   self.last[from] = m.s
   self:saveState()
   m.from = from

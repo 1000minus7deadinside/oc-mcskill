@@ -12,6 +12,9 @@ local N = require("shop_net")
 local T = require("shop_trade")
 local C = require("shop_cfg")
 local U = require("shop_ui")
+local Log = require("shop_log")
+local Hud = require("shop_hud")
+local Saver = require("shop_saver")
 local args = { ... }
 local COL = U.C
 
@@ -21,7 +24,7 @@ local lc = L.load(LC_PATH, nil)
 local cfg = L.load(CFG_PATH, nil) or C.default()
 local ui, net, bank, trade
 local pim, me, modem
-local S = { pairUntil = 0, nextFlush = 0, nextSync = 0, allowExit = false, meCache = nil }
+local S = { pairUntil = 0, nextFlush = 0, nextSync = 0, meCache = nil, meSort = "name" }
 
 ---------------------------------------------------------------- компоненты
 local function comp(kind)
@@ -37,50 +40,112 @@ local function attach()
   modem = comp("modem")
 end
 
----------------------------------------------------------------- события
-local handleMsg -- вперёд
+---------------------------------------------------------------- события (физическая клавиатура — основной ввод; Ctrl+C шоп не останавливает)
+local handleMsg
+local evHold = {}
+local function rawPull(timeout)
+  if #evHold > 0 then
+    local ev = table.remove(evHold, 1)
+    return table.unpack(ev, 1, ev.n or #ev)
+  end
+  if computer.pullSignal then return computer.pullSignal(timeout) end
+  local ok, a, b, c, d, e, f, g, h = pcall(event.pull, timeout)
+  if not ok then return "interrupted" end
+  return a, b, c, d, e, f, g, h
+end
 local function onNet(ev) if net then local m = net:accept(ev); if m then handleMsg(m) end end end
 local function drain()
   while net and #net.pending > 0 do
     local m = table.remove(net.pending, 1)
-    if not m.ev then handleMsg(m) end
+    if m.ev then evHold[#evHold + 1] = m.ev elseif not m.ev then handleMsg(m) end
   end
 end
-local syncCfg
+local syncCfg, slog, hud, hudSt
 local function periodic()
   local now = computer.uptime()
   if trade and now >= S.nextFlush then S.nextFlush = now + 10; pcall(trade.flush, trade) end
   if lc and lc.role ~= "main" and net and lc.main and now >= S.nextSync then S.nextSync = now + 60; pcall(syncCfg) end
+  if slog then pcall(slog.tick, slog) end
+  if slog and lc and lc.role == "log" and net and lc.main and now >= (S.nextLogSync or 0) then
+    S.nextLogSync = now + 15
+    local pack = net:request(lc.main, "logsync", { after = slog.lastIn, n = 20 }, 3, 1)
+    if pack and pack.ok and type(pack.list) == "table" then
+      for i = 1, #pack.list do
+        local rec = pack.list[i]
+        if type(rec) == "table" and rec.typ then pcall(slog.emit, slog, rec.typ, rec) end
+      end
+    end
+  end
+  if hud and hudSt and lc and (lc.hud or {}).on and now >= (S.nextHud or 0) then
+    S.nextHud = now + ((lc.hud and lc.hud.interval) or 2)
+    pcall(S.hudTick)
+  end
 end
--- ждём касания экрана. who = чьё касание принимать (nil — любое). watch = следить, что игрок всё ещё на PIM.
-local function waitTouch(who, timeout, watch)
+local function sameNick(a, b)
+  if not a or not b then return false end
+  return L.nickKey(a) == L.nickKey(b) or a == b
+end
+local function keyAllowed(who, player)
+  if not who then return false end
+  if type(player) ~= "string" or player == "" then return false end
+  return sameNick(who, player)
+end
+-- kind: touch, key, clip, left, timeout. Left при watch разворачивает сеанс (error "left").
+local function waitEvent(who, timeout, watch)
   local deadline = computer.uptime() + (timeout or 90)
   local nextCheck = computer.uptime() + 1
   while true do
     drain(); periodic()
-    local ev = table.pack(event.pull(1))
+    local ev = table.pack(rawPull(math.max(0, math.min(1, deadline - computer.uptime()))))
     local n = ev[1]
     if n == "touch" then
-      if who == nil or ev[6] == who then return ev[3], ev[4], ev[6] end
+      if who == nil or sameNick(ev[6], who) then return "touch", ev[3], ev[4], ev[6] end
+    elseif n == "player_on" then
+      return "player_on", ev[2]
+    elseif n == "key_down" then
+      if keyAllowed(who, ev[5]) then return "key", ev[3], ev[4], ev[5] end
+    elseif n == "key_up" then
+      -- глотаем, до оболочки не доходит
+    elseif n == "clipboard" then
+      if keyAllowed(who, ev[4]) then return "clip", ev[3], ev[4] end
     elseif n == "modem_message" then onNet(ev)
-    elseif n == "player_off" and watch and ev[2] == who then return nil, "left"
-    elseif n == "interrupted" and S.allowExit then error("выход", 0)
+    elseif n == "player_off" and watch and who and (sameNick(ev[2], who) or ev[2] == who) then
+      error("left", 0)
+    elseif n == "interrupted" then
+      -- Ctrl+C / Ctrl+Alt+C: игнорируем всегда. Выход только из меню владельца.
     end
     local now = computer.uptime()
     if watch and now >= nextCheck then
       nextCheck = now + 1
-      if trade:who() ~= who then return nil, "left" end
+      if not trade or trade:who() ~= who then error("left", 0) end
     end
-    if now > deadline then return nil, "timeout" end
+    if now > deadline then return "timeout" end
   end
 end
--- показать кнопки (уже нарисованы) и вернуть id нажатой
-local function pick(who, timeout, watch)
+local function waitTouch(who, timeout, watch)
+  local kind, a, b, c = waitEvent(who, timeout, watch)
+  if kind == "touch" then return a, b, c end
+  return nil, kind
+end
+-- opts.confirm: клавиши не подтверждают покупку (Enter игнорируется, Escape = отмена)
+-- opts.keys: вернуть нажатие клавиши вызывающему
+local function pick(who, timeout, watch, opts)
+  opts = opts or {}
   while true do
-    local x, y, err = waitTouch(who, timeout, watch)
-    if not x then return nil, err end
-    local id = ui:hit(x, y)
-    if id then return id end
+    local kind, a, b, c = waitEvent(who, timeout, watch)
+    if kind == "timeout" then return nil, "timeout" end
+    if kind == "touch" then
+      local id = ui:hit(a, b)
+      if id then return id end
+    elseif kind == "key" then
+      if opts.confirm then
+        if a == 27 then return "back" end
+      elseif opts.keys then
+        return "key", a, b
+      end
+    elseif kind == "clip" and opts.clip then
+      return "clip", a
+    end
   end
 end
 local function say(who, title, text, color, secs, watch)
@@ -89,9 +154,39 @@ local function say(who, title, text, color, secs, watch)
   ui:bar({ { "ok", "ПОНЯТНО", COL.btn } })
   pick(who, secs or 15, watch)
 end
+local function applyChar(s, ch, code, maxLen)
+  maxLen = maxLen or 40
+  s = s or ""
+  if ch == 8 or ch == 127 or code == 14 then return unicode.sub(s, 1, -2)
+  elseif ch == 13 then return s, "ok"
+  elseif ch == 27 or code == 1 then return s, "esc"
+  elseif type(ch) == "number" and ch >= 32 and ch ~= 127 then
+    local c = L.uchr(ch)
+    if c ~= "" and unicode.len(s) < maxLen then s = s .. c end
+  end
+  return s
+end
+local function applyKbId(s, id, maxLen)
+  maxLen = maxLen or 40
+  if id == "kBSP" or id == "k<" then return unicode.sub(s, 1, -2)
+  elseif id == "kCLR" or id == "kC" then return ""
+  elseif id == "kSPC" then
+    if unicode.len(s) < maxLen then s = s .. " " end
+    return s
+  elseif id == "kOK" then return s, "ok"
+  elseif id == "kHIDE" then return s, "hide"
+  elseif id == "kLANG" then return s, "lang"
+  elseif type(id) == "string" and id:sub(1, 2) == "c:" then
+    if unicode.len(s) < maxLen then s = s .. id:sub(3) end
+    return s
+  elseif type(id) == "string" and id:sub(1, 1) == "k" and #id == 2 and id:sub(2):match("[%d]") then
+    if #s < 12 then s = s .. id:sub(2); if s:match("^0%d") then s = s:sub(2) end end
+    return s
+  end
+  return s
+end
 
----------------------------------------------------------------- ввод числа на экране
--- o: { title, lines (текст слева), def, max (кнопка МАКС), maxWhy, min, hard }
+---------------------------------------------------------------- ввод числа (клавиатура + экранные кнопки)
 local function inputNumber(who, watch, o)
   local v = o.def and tostring(o.def) or ""
   local hint
@@ -108,58 +203,161 @@ local function inputNumber(who, watch, o)
   end
   draw()
   while true do
-    local id, err = pick(who, 120, watch)
-    if not id or id == "back" then return nil, err end
+    local kind, a, b = waitEvent(who, 120, watch)
+    local id
+    if kind == "timeout" then return nil, "timeout" end
+    if kind == "touch" then id = ui:hit(a, b)
+    elseif kind == "key" then
+      if a == 13 then id = "ok"
+      elseif a == 27 then id = "back"
+      else
+        local nv, act = applyChar(v, a, b, 12)
+        if act == "esc" then id = "back" else v = nv:gsub("[^0-9]", ""); if v:match("^0%d") then v = v:sub(2) end; hint = nil; draw() end
+      end
+    end
+    if id == "back" or (kind == "timeout") then return nil, id == "back" and "back" or kind end
     if id == "ok" then
       local n = L.int(v == "" and 0 or v, o.min or 1, o.hard or L.MAXN)
       if n then return n end
       hint = "Нужно целое число от " .. L.fmt(o.min or 1) .. (o.hard and (" до " .. L.fmt(o.hard)) or "")
-      v = ""
-    elseif id == "max" then v = tostring(o.max); hint = nil
-    elseif id == "kC" then v = ""
-    elseif id == "k<" then v = unicode.sub(v, 1, -2)
-    elseif id:sub(1, 1) == "k" and #v < 12 then
-      v = v .. id:sub(2); if v:match("^0%d") then v = v:sub(2) end
+      v = ""; draw()
+    elseif id == "max" then v = tostring(o.max); hint = nil; draw()
+    elseif id then
+      v = applyKbId(v, id, 12)
+      if type(v) == "string" and v:match("^0%d") then v = v:sub(2) end
+      hint = nil; draw()
     end
-    draw()
   end
 end
 
----------------------------------------------------------------- список с листанием
--- o: { title, count, row = function(i)->text,color ; extra = {{id,label,color}} ; header }
+---------------------------------------------------------------- список с листанием, поиском и клавиатурой
+-- o: title, count, row(i)->text,color, label(i)->строка для поиска, extra, header, empty, right, search, noKb
 local function listScreen(who, watch, o)
-  local per = math.max(3, math.floor((ui.h - 6) / 2))
-  local page = 1
+  local q, lang, kb, page = "", "ru", false, 1
+  local function per()
+    local top, bot = 3, 4
+    if o.search then top = 4 end
+    if kb then bot = bot + ui:kbHeight() end
+    return math.max(3, math.floor((ui.h - top - bot) / 2))
+  end
+  local srcN = o.count or 0
+  local function labels()
+    local get = o.label or function(i)
+      local t = o.row(i)
+      return L.lower(tostring(t or ""))
+    end
+    -- кэш lower на время экрана
+    if not o._low or o._n ~= srcN then
+      o._low = {}; o._n = srcN
+      for i = 1, srcN do o._low[i] = L.lower(tostring(get(i) or "")); if i % 250 == 0 then L.yield() end end
+    end
+    return o._low
+  end
   while true do
-    local pages = math.max(1, math.ceil(o.count / per))
+    srcN = o.count or 0
+    local idx
+    if o.search then
+      local low = labels()
+      idx = L.searchFilter(low, q, function(s) return s end)
+    else
+      idx = {}; for i = 1, srcN do idx[i] = i end
+    end
+    local rows = per()
+    local pages = math.max(1, math.ceil(#idx / rows))
     if page > pages then page = pages end
-    ui:clear(o.title, (o.right or "") .. "  стр. " .. page .. "/" .. pages)
-    if o.header then ui:text(2, 2, ui:cut(o.header, ui.w - 2), COL.dim) end
-    if o.count == 0 then ui:center(8, o.empty or "Список пуст", COL.dim) end
-    for k = 1, per do
-      local i = (page - 1) * per + k
-      if i > o.count then break end
+    if page < 1 then page = 1 end
+    ui:clear(o.title, (o.right or "") .. "  " .. #idx .. "/" .. srcN .. "  стр. " .. page .. "/" .. pages)
+    local y0 = 2
+    if o.search then ui:searchBar(q, 2); y0 = 3 end
+    if o.header then ui:text(2, y0, ui:cut(o.header, ui.w - 2), COL.dim); y0 = y0 + 1 end
+    if #idx == 0 then ui:center(8, (q ~= "" and "Нет совпадений. Сотрите поиск или напишите иначе.") or (o.empty or "Список пуст"), COL.dim) end
+    for k = 1, rows do
+      local j = (page - 1) * rows + k
+      if j > #idx then break end
+      local i = idx[j]
       local txt, color = o.row(i)
-      ui:btn("r" .. i, 2, 3 + (k - 1) * 2, ui.w - 2, 1, "", (k % 2 == 0) and 0x1C2A3A or 0x24364A)
-      ui:text(3, 3 + (k - 1) * 2, ui:cut(txt, ui.w - 4), color or COL.text, (k % 2 == 0) and 0x1C2A3A or 0x24364A)
+      local y = y0 + (k - 1) * 2
+      ui:btn("r" .. i, 2, y, ui.w - 2, 1, "", (k % 2 == 0) and 0x1C2A3A or 0x24364A)
+      ui:text(3, y, ui:cut(txt, ui.w - 4), color or COL.text, (k % 2 == 0) and 0x1C2A3A or 0x24364A)
     end
     local bar = {}
     if pages > 1 then bar[#bar + 1] = { "prev", "◄ НАЗАД" }; bar[#bar + 1] = { "next", "ВПЕРЁД ►" } end
     for _, e in ipairs(o.extra or {}) do bar[#bar + 1] = e end
     bar[#bar + 1] = { "back", "ВЫХОД", COL.bad }
-    ui:bar(bar)
-    local id, err = pick(who, 120, watch)
-    if not id or id == "back" then return nil, err end
-    if id == "prev" then page = page > 1 and page - 1 or pages
+    if kb then
+      ui:keyboard(q, lang, 3)
+      ui:bar(bar)
+    else
+      ui:bar(bar)
+    end
+    -- накапливаем быстрые нажатия, рисуем один раз
+    local kind, a, b = waitEvent(who, 120, watch)
+    local function eatKeys()
+      while true do
+        -- zero-timeout
+        if #evHold == 0 and computer.pullSignal then
+          local ev = table.pack(computer.pullSignal(0))
+          if ev[1] then evHold[#evHold + 1] = ev else break end
+        else break end
+      end
+    end
+    if kind == "timeout" then return nil, "timeout" end
+    local id
+    if kind == "touch" then id = ui:hit(a, b)
+    elseif kind == "key" then
+      local nq, act = applyChar(q, a, b, 40)
+      if act == "ok" or act == "esc" then
+        if act == "esc" then if q ~= "" then q = ""; page = 1 else return nil, "back" end
+        end
+      else q = nq; page = 1 end
+      eatKeys()
+      -- доп. символы из очереди
+      while #evHold > 0 and evHold[1][1] == "key_down" do
+        local ev = table.remove(evHold, 1)
+        if keyAllowed(who, ev[5]) then q = applyChar(q, ev[3], ev[4], 40); page = 1 end
+      end
+    elseif kind == "clip" then
+      q = L.lower(tostring(a or "")):sub(1, 40); page = 1
+    end
+    if id == "back" then return nil, "back"
+    elseif id == "prev" then page = page > 1 and page - 1 or pages
     elseif id == "next" then page = page < pages and page + 1 or 1
-    elseif id:sub(1, 1) == "r" then return "row", tonumber(id:sub(2))
-    else return id end
+    elseif id == "kb" then kb = not kb
+    elseif id == "kLANG" then lang = (lang == "ru") and "en" or "ru"
+    elseif id == "kHIDE" then kb = false
+    elseif id == "kOK" then kb = false
+    elseif id and (id:sub(1, 2) == "c:" or id == "kBSP" or id == "kCLR" or id == "kSPC") then
+      q = applyKbId(q, id, 40); page = 1
+    elseif id and id:sub(1, 1) == "r" then return "row", tonumber(id:sub(2))
+    elseif id then return id end
   end
 end
 
 ---------------------------------------------------------------- банк и настройки (локально или по сети)
+local function energyInfo()
+  if computer.energy and computer.maxEnergy then
+    local e, m = tonumber(computer.energy()), tonumber(computer.maxEnergy())
+    if e and m and m > 0 then return e / m, e, m end
+  end
+  if Hud and Hud.readEnergy then
+    local ok, r = pcall(Hud.readEnergy)
+    if ok and r and r.max and r.max > 0 then return (r.stored or 0) / r.max, r.stored, r.max end
+  end
+end
+local ENERGY_WARN, ENERGY_REFUSE = 0.20, 0.05
 local function bankCall(req)
+  local op = req and req.op
+  local always = { commit = true, forceclose = true, openlist = true, accounts = true, bal = true, owed = true, owedone = true, visit = true }
   if lc.role == "main" then
+    if bank and bank.blocked and not always[op] then
+      return { ok = false, err = "диск банка переполнен или снимок повреждён — торговля приостановлена" }
+    end
+    if not always[op] then
+      local pct = energyInfo()
+      if pct and pct < ENERGY_REFUSE then
+        return { ok = false, err = "мало энергии на главном ПК, подождите" }
+      end
+    end
     return bank:op(req, { from = "local", admin = req.by ~= nil and C.isOwner(cfg, req.by), by = req.by })
   end
   if not net or not lc.main then return nil, "нет сети" end
@@ -215,63 +413,140 @@ local function meListLocal(refresh)
   if not ok or type(raw) ~= "table" then return nil, "МЭ не отвечает: " .. tostring(raw) end
   local out = {}
   for i = 1, (raw.n or #raw) do
-    local s = L.norm(raw[i])
-    if s then out[#out + 1] = { id = s.id, dmg = s.dmg, label = s.label, qty = s.qty, tag = s.tag } end
-    if i % 1000 == 0 then os.sleep(0) end -- очень большая МЭ: даём игре вздохнуть (только в меню владельца)
+    local st = L.norm(raw[i])
+    if st then out[#out + 1] = { id = st.id, dmg = st.dmg, label = st.label, qty = st.qty, tag = st.tag, low = L.lower(st.label or "") } end
+    if i % 500 == 0 then L.yield() end
   end
   raw = nil
   table.sort(out, function(a, b) if a.label == b.label then return a.dmg < b.dmg end return a.label < b.label end)
+  for i, it in ipairs(out) do it.num = i end
   S.meCache = { t = computer.uptime(), list = out }
   return out
 end
-local PAGE = 8
-local function mePage(p)
-  local list, err = meListLocal(p == 1)
-  if not list then return { ok = false, err = err } end
-  local items = {}
-  for i = (p - 1) * PAGE + 1, math.min(#list, p * PAGE) do items[#items + 1] = list[i] end
-  return { ok = true, total = #list, items = items }
-end
-local function mePageAny(p, exclude)
-  if me then return mePage(p) end
-  if lc.role == "main" then
-    for addr, n in pairs(cfg.nodes) do
-      local r = (addr ~= exclude) and net and net:request(addr, "melist", { p = p }, 3, 1)
-      if r and r.ok then return r end
+-- page/query: номера (num) всегда от сортировки по имени, даже если сейчас смотрим «по количеству»
+local function meQuery(q, p, per, sort, exclude)
+  sort = (sort == "qty") and "qty" or "name"
+  per = L.int(per, 1, 40) or 8
+  p = L.int(p, 1, 100000) or 1
+  q = tostring(q or "")
+  local list, err
+  if me then list, err = meListLocal(p == 1 and q == "")
+  elseif lc.role == "main" then
+    for addr in pairs(cfg.nodes) do
+      if addr ~= exclude and net then
+        local r = net:request(addr, "melist", { q = q, p = p, per = per, sort = sort }, 3, 1)
+        if r and r.ok then return r end
+      end
     end
     return { ok = false, err = "ни у одного ПК нет МЭ-интерфейса" }
+  else
+    return (net and net:request(lc.main, "melist", { q = q, p = p, per = per, sort = sort }, 4, 2)) or { ok = false, err = "главный ПК не отвечает" }
   end
-  return (net and net:request(lc.main, "melist", { p = p }, 4, 2)) or { ok = false, err = "главный ПК не отвечает" }
+  if not list then return { ok = false, err = err } end
+  local idx = L.searchFilter(list, q, function(it) return it.low or L.lower(it.label or "") end)
+  if sort == "qty" then
+    table.sort(idx, function(a, b)
+      local qa, qb = list[a].qty or 0, list[b].qty or 0
+      if qa == qb then return (list[a].num or a) < (list[b].num or b) end
+      return qa > qb
+    end)
+  end
+  local items = {}
+  for j = (p - 1) * per + 1, math.min(#idx, p * per) do
+    local it = list[idx[j]]
+    items[#items + 1] = { id = it.id, dmg = it.dmg, label = it.label, qty = it.qty, tag = it.tag, i = it.num }
+  end
+  return { ok = true, total = #list, hits = #idx, items = items, sort = sort, q = q }
 end
--- владелец выбирает предмет из МЭ по номеру
+local function meByNumber(n)
+  n = L.int(n, 1, 1000000)
+  if not n then return nil end
+  if me then
+    local list = meListLocal(false)
+    return list and list[n]
+  end
+  local r = meQuery("", n, 1, "name")
+  -- fallback: request exact page of size 1 at index n with empty q and name sort
+  if r and r.ok then
+    -- with name sort and empty q, page n per=1 is item n
+    local rr = meQuery("", n, 1, "name")
+    local it = rr and rr.ok and rr.items[1]
+    if it and it.i == n then return it end
+  end
+  if lc.role == "main" and net then
+    for addr in pairs(cfg.nodes) do
+      local rr = net:request(addr, "melist", { q = "", p = n, per = 1, sort = "name" }, 3, 1)
+      local it = rr and rr.ok and rr.items and rr.items[1]
+      if it and it.i == n then return it end
+    end
+  elseif net and lc.main then
+    local rr = net:request(lc.main, "melist", { q = "", p = n, per = 1, sort = "name" }, 4, 2)
+    local it = rr and rr.ok and rr.items and rr.items[1]
+    if it and it.i == n then return it end
+  end
+end
 local function pickME(who, title)
-  local p = 1
+  local p, q, lang, kb, sort = 1, "", "ru", false, S.meSort or "name"
   while true do
+    local kh = kb and ui:kbHeight() or 0
+    local per = math.max(4, math.floor((ui.h - 8 - kh) / 2))
     ui:clear(title, who); ui:center(10, "Читаю МЭ-сеть…", COL.dim)
-    local r = mePageAny(p)
+    local r = meQuery(q, p, per, sort)
     if not r or not r.ok then say(who, title, "Не удалось получить список МЭ: " .. tostring(r and r.err), COL.bad); return nil end
-    local pages = math.max(1, math.ceil(r.total / PAGE))
-    ui:clear(title, "всего " .. r.total .. ", стр. " .. p .. "/" .. pages)
-    ui:text(2, 2, "Коснитесь предмета или нажмите «НОМЕР» и введите его номер", COL.dim)
-    for k, it in ipairs(r.items) do
-      local i = (p - 1) * PAGE + k
-      local y = 3 + (k - 1) * 2
-      ui:btn("r" .. i, 2, y, ui.w - 2, 1, "", 0x24364A)
-      ui:text(3, y, string.format("%4d. %s", i, ui:cut(it.label, ui.w - 30)), it.tag and COL.dim or COL.text, 0x24364A)
+    local hits = r.hits or r.total
+    local pages = math.max(1, math.ceil(hits / per))
+    if p > pages then p = pages end
+    ui:clear(title, "всего " .. r.total .. (q ~= "" and (", найдено " .. hits) or "") .. ", стр. " .. p .. "/" .. pages)
+    ui:searchBar(q, 2)
+    ui:text(2, 3, "Номер в списке не меняется от поиска и сортировки. Коснитесь строки или «НОМЕР».", COL.dim)
+    for k, it in ipairs(r.items or {}) do
+      local y = 4 + (k - 1) * 2
+      local num = it.i or ((p - 1) * per + k)
+      ui:btn("r" .. num, 2, y, ui.w - 2, 1, "", 0x24364A)
+      ui:text(3, y, string.format("%4d. %s", num, ui:cut(it.label, ui.w - 30)), it.tag and COL.dim or COL.text, 0x24364A)
       ui:text(ui.w - 22, y, (it.tag and "NBT! " or "") .. L.fmt(it.qty) .. " шт.", COL.yel, 0x24364A)
     end
-    ui:bar({ { "prev", "◄" }, { "next", "►" }, { "num", "НОМЕР", COL.sel }, { "back", "ОТМЕНА", COL.bad } })
-    local id = pick(who, 180)
-    if not id or id == "back" then return nil end
-    local idx
-    if id == "prev" then p = p > 1 and p - 1 or pages
+    local bar = {
+      { "prev", "◄" }, { "next", "►" },
+      { "sort", (sort == "qty") and "СОРТ: ПО КОЛ-ВУ" or "СОРТ: ПО ИМЕНИ", COL.sel },
+      { "num", "НОМЕР", COL.sel }, { "back", "ОТМЕНА", COL.bad }
+    }
+    if kb then ui:keyboard(q, lang, 3) end
+    ui:bar(bar)
+    local kind, a, b = waitEvent(who, 180, false)
+    local id
+    if kind == "timeout" then return nil end
+    if kind == "touch" then id = ui:hit(a, b)
+    elseif kind == "key" then
+      local nq, act = applyChar(q, a, b, 40)
+      if act == "esc" then if q ~= "" then q = ""; p = 1 else return nil end
+      elseif act ~= "ok" then q = nq; p = 1 end
+    elseif kind == "clip" then q = tostring(a or ""):sub(1, 40); p = 1
+    end
+    if not id then
+    elseif id == "back" then return nil
+    elseif id == "prev" then p = p > 1 and p - 1 or pages
     elseif id == "next" then p = p < pages and p + 1 or 1
-    elseif id == "num" then idx = inputNumber(who, false, { title = title, lines = "Номер предмета из списка (1–" .. r.total .. ")", hard = r.total })
-    elseif id:sub(1, 1) == "r" then idx = tonumber(id:sub(2)) end
-    if idx then
-      local pp = math.ceil(idx / PAGE)
-      local rr = (pp == p) and r or mePageAny(pp)
-      local it = rr and rr.ok and rr.items[idx - (pp - 1) * PAGE]
+    elseif id == "sort" then sort = (sort == "qty") and "name" or "qty"; S.meSort = sort; p = 1
+    elseif id == "kb" then kb = not kb
+    elseif id == "kLANG" then lang = (lang == "ru") and "en" or "ru"
+    elseif id == "kHIDE" or id == "kOK" then kb = false
+    elseif id == "num" then
+      local n = inputNumber(who, false, { title = title, lines = "Номер предмета из полного списка (1–" .. r.total .. "), не из отфильтрованного.", hard = r.total })
+      if n then
+        local it = meByNumber(n)
+        if it then
+          if it.tag then say(who, title, "У этого предмета есть NBT (зачарование, имя, заряд). Такие предметы нельзя добавить: их легко подделать.", COL.bad)
+          else return it end
+        else say(who, title, "Нет предмета с номером " .. n, COL.bad, 5) end
+      end
+    elseif id:sub(1, 2) == "c:" or id == "kBSP" or id == "kCLR" or id == "kSPC" then
+      q = applyKbId(q, id, 40); p = 1
+    elseif id:sub(1, 1) == "r" then
+      local n = tonumber(id:sub(2))
+      local it
+      for _, x in ipairs(r.items or {}) do if x.i == n then it = x; break end end
+      if not it then it = meByNumber(n) end
       if it then
         if it.tag then say(who, title, "У этого предмета есть NBT (зачарование, имя, заряд). Такие предметы нельзя добавить: их легко подделать.", COL.bad)
         else return it end
@@ -335,14 +610,19 @@ function handleMsg(m)
       else ok, err = cfgOp(b.op, b.by) end
       net:reply(m, { ok = ok == true, err = err, ver = cfg.ver })
     elseif m.t == "melist" then
-      net:reply(m, mePageAny(L.int(b.p, 1, 10000) or 1, m.from))
+      net:reply(m, meQuery(b.q, b.p, b.per, b.sort, m.from))
+    elseif m.t == "logsync" then
+      net:reply(m, { ok = true, list = slog and slog:since(L.int(b.after, 0, 1e18) or 0, L.int(b.n, 1, 40) or 20) or {}, seq = slog and slog.seq })
     elseif m.t == "ping" then
       net:reply(m, { ok = true, ver = cfg.ver })
     end
   else
     if m.from ~= lc.main then return end
     if m.t == "cfgver" then if b.ver ~= cfg.ver then S.nextSync = 0 end
-    elseif m.t == "melist" then net:reply(m, mePage(L.int(b.p, 1, 10000) or 1)) end
+    elseif m.t == "melist" then net:reply(m, meQuery(b.q, b.p, b.per, b.sort))
+    elseif m.t == "logev" and slog and lc.role == "log" then
+      if type(b) == "table" and b.typ then pcall(slog.emit, slog, b.typ, b) end
+    end
   end
 end
 
@@ -377,7 +657,8 @@ local function admGoodEdit(who, e)
 end
 local function admGoods(who)
   while true do
-    local act, i = listScreen(who, false, { title = "ТОВАРЫ НА ПРОДАЖУ", count = #cfg.goods, header = "№   Товар                                   Цена",
+    local act, i = listScreen(who, false, { title = "ТОВАРЫ НА ПРОДАЖУ", count = #cfg.goods, header = "№   Товар                                   Цена", search = true,
+      label = function(k) return cfg.goods[k].fp.label end,
       row = function(k) local e = cfg.goods[k]; return string.format("%-3d ", e.id) .. ui:pad(e.fp.label, 38) .. " " .. L.fmt(e.price) .. " " .. cfg.unit .. " / " .. e.per .. " шт" end,
       extra = { { "add", "+ ДОБАВИТЬ", COL.ok } }, empty = "Товаров нет. Нажмите «+ ДОБАВИТЬ»" })
     if not act then return end
@@ -442,8 +723,9 @@ local function itemFromSlot1(who)
 end
 local function admScupka(who)
   while true do
-    local act, i = listScreen(who, false, { title = "СКУПКА (магазин покупает у игроков)", count = #cfg.scupka,
+    local act, i = listScreen(who, false, { title = "СКУПКА (магазин покупает у игроков)", count = #cfg.scupka, search = true,
       header = "№   Что берём                         Партия   Платим",
+      label = function(k) return cfg.scupka[k].fp.label end,
       row = function(k) local e = cfg.scupka[k]; return string.format("%-3d ", e.id) .. ui:pad(e.fp.label, 32) .. string.format(" %6d → ", e.lot) .. payText(e) end,
       extra = { { "add", "+ ДОБАВИТЬ", COL.ok } }, empty = "Скупка пуста. Нажмите «+ ДОБАВИТЬ»" })
     if not act then return end
@@ -509,11 +791,21 @@ local function admAccounts(who)
   local r = bankCall({ op = "accounts", by = who })
   if not r or not r.ok then say(who, "Ошибка", "Банк: " .. tostring(r and r.err or "нет связи"), COL.bad); return end
   local list = r.list
-  local act, i = listScreen(who, false, { title = "БАЛАНСЫ ИГРОКОВ", count = #list, row = function(k) return ui:pad(list[k][1], 24) .. " " .. L.fmt(list[k][2]) .. " " .. cfg.unit end })
+  local act, i = listScreen(who, false, { title = "БАЛАНСЫ ИГРОКОВ", count = #list, search = true,
+    label = function(k) return (list[k].n or list[k][1] or "") end,
+    row = function(k)
+      local e = list[k]
+      local name, bal = e.n or e[1], e.bal or e[2]
+      local extra = ""
+      if e.visits then extra = "   визитов " .. L.fmt(e.visits) .. (e.last and ("  был " .. e.last) or "") .. "  +"..L.fmt(e.tin or 0).." / −"..L.fmt(e.tout or 0) end
+      return ui:pad(name, 18) .. " " .. L.fmt(bal) .. " " .. cfg.unit .. extra
+    end })
   if act ~= "row" then return end
-  local nick = list[i][1]
-  ui:clear("Баланс " .. nick, who)
-  ui:center(5, L.fmt(list[i][2]) .. " " .. cfg.unit, COL.yel)
+  local e = list[i]
+  local nick = e.key or e.n or e[1]
+  ui:clear("Баланс " .. (e.n or nick), who)
+  ui:center(5, L.fmt(e.bal or e[2]) .. " " .. cfg.unit, COL.yel)
+  if e.visits then ui:center(6, "Визитов: " .. L.fmt(e.visits) .. (e.last and ("   последний: " .. e.last) or ""), COL.dim) end
   ui:btn("plus", 3, 8, 36, 5, "+ НАЧИСЛИТЬ", COL.ok); ui:btn("minus", 42, 8, 36, 5, "− СПИСАТЬ", COL.bad)
   ui:bar({ { "back", "НАЗАД" } })
   local id = pick(who, 60)
@@ -632,7 +924,8 @@ local function adminMenu(who)
     local bw = math.floor((ui.w - 4) / 3)
     local items = { { "goods", "ТОВАРЫ (продажа)", COL.ok }, { "sc", "СКУПКА", COL.ok }, { "money", "ДЕНЬГИ", COL.warn },
       { "acc", "БАЛАНСЫ", COL.btn }, { "net", "ПК СЕТИ", COL.btn }, { "set", "НАСТРОЙКИ", COL.btn },
-      { "log", "ЖУРНАЛ", COL.btn2 }, { "stuck", "ЗАВИСШИЕ ОПЕРАЦИИ", COL.btn2 } }
+      { "log", "ЖУРНАЛ", COL.btn2 }, { "stuck", "ЗАВИСШИЕ ОПЕРАЦИИ", COL.btn2 }, { "hud", "ОЧКИ", COL.sel },
+      { "saver", "ЗАСТАВКА", COL.sel } }
     for k, it in ipairs(items) do
       local c, r = (k - 1) % 3, math.floor((k - 1) / 3)
       ui:btn(it[1], 2 + c * (bw + 1), 3 + r * 6, bw, 5, it[2], it[3])
@@ -640,7 +933,7 @@ local function adminMenu(who)
     ui:bar({ { "back", "ВЫЙТИ ИЗ МЕНЮ", COL.bad } })
     local id = pick(who, 180)
     if not id or id == "back" then L.log("АДМИН: выход", who); return end
-    local f = ({ goods = admGoods, sc = admScupka, money = admMoney, acc = admAccounts, net = admNet, set = admSettings, log = admLog, stuck = admStuck })[id]
+    local f = ({ goods = admGoods, sc = admScupka, money = admMoney, acc = admAccounts, net = admNet, set = admSettings, log = function(w) if lc.role=="log" then return S.logMenu(w) end return admLog(w) end, stuck = admStuck, hud = function(w) return S.admHud(w) end, saver = function(w) return S.admSaver(w) end })[id]
     if f then
       local ok, err = pcall(f, who)
       if not ok then if err == "выход" then error(err, 0) end L.log("ОШИБКА меню:", err); say(who, "Ошибка", tostring(err), COL.bad, 10) end
@@ -675,7 +968,7 @@ local function custBuyItem(nick, e, bal)
   ui:clear("Подтвердите покупку", nick)
   ui:para(3, 4, ui.w - 6, e.fp.label .. "\n" .. L.fmt(packs * e.per) .. " шт. за " .. L.fmt(cost) .. " " .. cfg.unit, COL.yel)
   ui:bar({ { "yes", "КУПИТЬ", COL.ok }, { "no", "ОТМЕНА", COL.bad } })
-  if pick(nick, 60, true) ~= "yes" then return end
+  if pick(nick, 60, true, { confirm = true }) ~= "yes" then return end
   ui:clear("Выдаю…", nick); ui:center(10, "Не сходите с PIM", COL.yel)
   result(nick, trade:buy(nick, e, packs, bal))
 end
@@ -683,8 +976,9 @@ local function custBuy(nick)
   while true do
     local bal = getBal(nick)
     if not bal then say(nick, "Нет связи", "Банк магазина не отвечает. Попробуйте позже.", COL.bad, 8, true); return end
-    local act, i = listScreen(nick, true, { title = "КУПИТЬ", right = "Баланс: " .. L.fmt(bal) .. " " .. cfg.unit, count = #cfg.goods,
+    local act, i = listScreen(nick, true, { title = "КУПИТЬ", right = "Баланс: " .. L.fmt(bal) .. " " .. cfg.unit, count = #cfg.goods, search = true,
       header = "Товар                                            Цена", empty = "Пока нечего купить",
+      label = function(k) return cfg.goods[k].fp.label end,
       row = function(k) local e = cfg.goods[k]; return ui:pad(e.fp.label, 46) .. " " .. L.fmt(e.price) .. " " .. cfg.unit .. " за " .. e.per .. " шт." end })
     if act ~= "row" then return end
     custBuyItem(nick, cfg.goods[i], bal)
@@ -692,8 +986,9 @@ local function custBuy(nick)
 end
 local function custSell(nick)
   while true do
-    local act, i = listScreen(nick, true, { title = "СКУПКА — магазин покупает у вас", count = #cfg.scupka, empty = "Сейчас магазин ничего не скупает",
+    local act, i = listScreen(nick, true, { title = "СКУПКА — магазин покупает у вас", count = #cfg.scupka, empty = "Сейчас магазин ничего не скупает", search = true,
       header = "Что берём                            Сколько    Что даём",
+      label = function(k) return cfg.scupka[k].fp.label end,
       row = function(k) local e = cfg.scupka[k]; return ui:pad(e.fp.label, 36) .. string.format(" %6d шт. → ", e.lot) .. payText(e) end })
     if act ~= "row" then return end
     local e = cfg.scupka[i]
@@ -710,7 +1005,7 @@ local function custSell(nick)
           ui:clear("Подтвердите", nick)
           ui:para(3, 4, ui.w - 6, "Сдать " .. L.fmt(lots * e.lot) .. " шт. «" .. e.fp.label .. "»\nи получить " .. (e.pay.kind == "item" and (L.fmt(lots * e.pay.amount) .. " " .. e.pay.fp.label) or (L.fmt(lots * e.pay.amount) .. " " .. cfg.unit)), COL.yel)
           ui:bar({ { "yes", "СДАТЬ", COL.ok }, { "no", "ОТМЕНА", COL.bad } })
-          if pick(nick, 60, true) == "yes" then
+          if pick(nick, 60, true, { confirm = true }) == "yes" then
             ui:clear("Принимаю…", nick); ui:center(10, "Не сходите с PIM", COL.yel)
             result(nick, trade:sell(nick, e, lots))
           end
@@ -729,7 +1024,7 @@ local function custDeposit(nick, have)
 end
 local function custWithdraw(nick, bal)
   local m = cfg.money
-  local e = { fp = m.fp, price = m.value, per = 1, keep = 0 }
+  local e = { fp = m.fp, price = m.value, per = 1, keep = 0, wd = true }
   local max, why = trade:buyLimit(nick, e, bal)
   if max < 1 then say(nick, "ВЫВЕСТИ", "Сейчас вывести нельзя: " .. why, COL.bad, 8, true); return end
   local n = inputNumber(nick, true, { title = "ВЫВЕСТИ ДЕНЬГИ", max = max, hard = trade.cap,
@@ -741,22 +1036,35 @@ local function custWithdraw(nick, bal)
 end
 local function session(nick)
   L.log("ИГРОК встал на PIM:", nick)
+  L.emit("session", { nick = nick, msg = "встал на PIM", cls = "N" })
   local offered = false
+  local greeted = false
+  local greet
+  do
+    local vr = bankCall({ op = "visit", nick = nick })
+    if vr and vr.ok then
+      greet = { isNew = vr.isNew, name = vr.name or nick, bal = vr.bal, visits = vr.visits }
+    end
+  end
   while trade:who() == nick do
     local bal, owed = getBal(nick)
+    if greet and greet.bal == nil then greet.bal = bal end
     local have = 0
     if cfg.money then local st = trade:scan(); have = st and T.count(st, cfg.money.fp) or 0 end
+    local hello = (not greet or greet.isNew) and ("Здравствуйте, " .. nick .. "!")
+      or ("С возвращением, " .. (greet.name or nick) .. "! Ваш баланс: " .. L.fmt(greet.bal or bal or 0) .. " " .. cfg.unit)
     -- «у вас 128, хотите внести?»
     if bal and have > 0 and not offered then
       offered = true
       ui:clear(cfg.name, nick)
-      ui:center(6, "Здравствуйте, " .. nick .. "!", COL.yel)
+      ui:center(6, hello, COL.yel)
       ui:center(9, "У вас " .. L.fmt(have) .. " шт. «" .. cfg.money.fp.label .. "». Хотите внести деньги на баланс?")
       ui:btn("yes", 6, 13, 32, 5, "ДА, ВНЕСТИ", COL.ok); ui:btn("no", ui.w - 37, 13, 32, 5, "НЕТ", COL.btn2)
       local id, why = pick(nick, 30, true)
       if id == "yes" then custDeposit(nick, have) elseif why == "left" then break end
     else
       ui:clear(cfg.name, nick .. "  |  Баланс: " .. (bal and (L.fmt(bal) .. " " .. cfg.unit) or "нет связи"))
+      if not greeted then ui:center(2, hello, COL.yel); greeted = true end
       if not bal then ui:center(3, "Нет связи с банком магазина — операции с балансом временно недоступны", COL.bad) end
       local bw = math.floor((ui.w - 3) / 2)
       ui:btn("buy", 2, 3, bw, 5, "КУПИТЬ", COL.ok); ui:btn("sell", 3 + bw, 3, bw, 5, "ПРОДАТЬ (СКУПКА)", COL.sel)
@@ -791,6 +1099,7 @@ local function session(nick)
     end
   end
   L.log("ИГРОК ушёл:", nick)
+  L.emit("session", { nick = nick, msg = "ушёл с PIM", cls = "N" })
 end
 
 ---------------------------------------------------------------- мастер настройки
@@ -849,12 +1158,15 @@ local function setup()
   if type(imp) ~= "table" then imp = nil end
   ui:clear("Какой это ПК?", owner)
   local bw = math.floor((ui.w - 4) / 2)
-  ui:btn("main", 2, 3, bw, 6, "ГЛАВНЫЙ ПК", COL.ok); ui:btn("terminal", 3 + bw, 3, bw, 6, "ЕЩЁ ОДИН ПК (терминал / админ)", COL.btn)
-  ui:para(2, 10, ui.w - 3, "ГЛАВНЫЙ — один на магазин: хранит балансы и цены. Если ПК всего один — выбирайте ГЛАВНЫЙ.\nЕЩЁ ОДИН — вторая касса на варпе (с PIM) или админ-экран без PIM за прилавком. Нужна сетевая карта и кабель до главного ПК." ..
+  ui:btn("main", 2, 3, bw, 5, "ГЛАВНЫЙ ПК", COL.ok)
+  ui:btn("terminal", 3 + bw, 3, bw, 5, "ЕЩЁ ОДИН ПК (касса / админ)", COL.btn)
+  ui:btn("log", 2, 9, ui.w - 3, 3, "ЛОГ-ПК (журнал на отдельном экране)", COL.sel)
+  ui:para(2, 13, ui.w - 3, "ГЛАВНЫЙ — один на магазин: хранит балансы и цены. Если ПК всего один — выбирайте ГЛАВНЫЙ.\nЕЩЁ ОДИН — вторая касса (с PIM) или админ-экран без PIM.\nЛОГ-ПК — только журнал, без торговли. Кроме главного нужна сетевая карта и кабель через ретранслятор." ..
     (imp and "\n\nНайдена дискета с настройками — данные возьмём с неё." or ""), COL.dim)
   ui:bar({ { "quit", "ВЫЙТИ", COL.bad } })
   local role = pick(owner, 600)
-  if role ~= "main" and role ~= "terminal" then return false end
+  if role ~= "main" and role ~= "terminal" and role ~= "log" then return false end
+
   local newlc = { role = role, port = 4711 }
   if role == "main" then
     cfg = L.load(CFG_PATH, nil) or C.default()
@@ -872,20 +1184,25 @@ local function setup()
       ui:para(3, 4, ui.w - 6, "На ГЛАВНОМ ПК: ⚙ МЕНЮ ВЛАДЕЛЬЦА → ПК СЕТИ → ДОБАВИТЬ ПК.\nПотом здесь нажмите ПОДКЛЮЧИТЬ.")
       ui:bar({ { "go", "ПОДКЛЮЧИТЬ", COL.ok }, { "quit", "ОТМЕНА", COL.bad } })
       if pick(owner, 600) ~= "go" then return false end
-      local tnet = N.new({ modem = modem, port = newlc.port, secret = newlc.secret, pull = event.pull, peers = function() return true end, statePath = DIR .. "net.db" })
-      local id = tnet:broadcast("hello", { role = pim and "terminal" or "admin", name = (pim and "касса " or "админ ") .. modem.address:sub(1, 4) })
+      local tnet = N.new({ modem = modem, port = newlc.port, secret = newlc.secret, pull = rawPull, peers = function() return true end, statePath = DIR .. "net.db" })
+      local helloRole = (role == "log" and "log") or (pim and "terminal") or "admin"
+      local helloName = (helloRole == "log" and "лог " or (pim and "касса " or "админ ")) .. modem.address:sub(1, 4)
+      local id = tnet:broadcast("hello", { role = helloRole, name = helloName })
       local deadline = computer.uptime() + 5
       local mainAddr
       while computer.uptime() < deadline and not mainAddr do
-        local ev = table.pack(event.pull(deadline - computer.uptime(), "modem_message"))
-        if ev[1] then local m = tnet:accept(ev); if m and m.t == "hello_r" and m.re == id and type(m.b) == "table" and m.b.ok then mainAddr = m.from end end
+        local ev = table.pack(rawPull(deadline - computer.uptime()))
+        if ev[1] == "modem_message" then
+          local m = tnet:accept(ev)
+          if m and m.t == "hello_r" and m.re == id and type(m.b) == "table" and m.b.ok then mainAddr = m.from end
+        elseif ev[1] and ev[1] ~= "interrupted" then evHold[#evHold + 1] = ev end
       end
       tnet:close()
       if mainAddr then newlc.main = mainAddr; break end
       say(owner, "Нет ответа", "Главный ПК не ответил. Проверьте: кабель/ретранслятор, код сети, нажата ли «ДОБАВИТЬ ПК» на главном (действует 3 минуты).", COL.bad, 30)
     end
   end
-  if pim and me then
+  if pim and me and role ~= "log" then
     local dME, dPIM, s = detectDirs(owner)
     if dME then newlc.dirME, newlc.dirPIM = dME, dPIM end
     if s and role == "main" and not cfg.money then
@@ -916,9 +1233,75 @@ local function setup()
 end
 
 ---------------------------------------------------------------- запуск
+local function diskWarnLine()
+  if not slog then return nil end
+  local d = slog:disk()
+  if d.blocked then return "ДИСК ЖУРНАЛА ПОЛОН: важные записи на этом диске не пишутся. Сделайте АРХИВ. Магазин при этом работает." end
+  if (d.warn or 0) >= 95 then return "Диск журнала заполнен на " .. math.floor(d.pct * 100) .. "%! Сделайте архив важных записей." end
+  if (d.warn or 0) >= 80 then return "Диск журнала заполнен на " .. math.floor(d.pct * 100) .. "%. Пора архивировать." end
+end
+
+
+local saverSt, saverOn, saverPhase, saverNext = nil, false, 0, 0
+local function saverCfg()
+  local d = Saver.defaults()
+  local sv = (cfg and cfg.saver) or d
+  for k, v in pairs(d) do if sv[k] == nil then sv[k] = v end end
+  if _G.SHOP_SAVER == false then sv = { on = false, text = sv.text, blink = sv.blink, fill = sv.fill, shadow = sv.shadow, period = sv.period } end
+  return sv
+end
+local function saverStop()
+  if saverSt then pcall(Saver.release, saverSt, ui and ui.gpu) end
+  saverSt, saverOn, saverPhase = nil, false, 0
+end
+local function saverStart()
+  if not ui or not Saver then return false end
+  local sc = saverCfg()
+  saverStop()
+  saverSt = Saver.prepare(ui.gpu, ui.w, ui.h, sc.text or "WARP SKUP")
+  saverPhase = 0
+  Saver.paint(saverSt, ui.gpu, sc.fill, sc.shadow)
+  saverOn = true
+  saverNext = (computer.uptime and computer.uptime() or 0) + (sc.period or 1)
+  return true
+end
+local function saverTick()
+  if not saverOn or not saverSt then return end
+  local sc = saverCfg()
+  if sc.blink == false then return end
+  local now = computer.uptime and computer.uptime() or 0
+  if now < saverNext then return end
+  saverNext = now + (tonumber(sc.period) or 1)
+  saverPhase = 1 - saverPhase
+  if saverPhase == 0 then Saver.recolor(saverSt, ui.gpu, sc.fill, sc.shadow)
+  else Saver.recolor(saverSt, ui.gpu, sc.shadow, sc.fill) end
+end
+
 local function idle()
-  ui:clear(cfg.name, (lc.role == "main" and "главный ПК" or "терминал"))
-  if trade then
+  local sc = saverCfg()
+  if trade and sc.on ~= false then
+    saverStart()
+    return
+  end
+  saverStop()
+  local roleRu = ({ main = "главный ПК", terminal = "терминал", log = "лог-ПК", admin = "админ-ПК" })[lc.role] or lc.role
+  ui:clear(cfg.name, roleRu)
+  local wline = diskWarnLine()
+  if wline then ui:center(2, wline, COL.bad) end
+  do
+    local pct = energyInfo()
+    if pct and pct < ENERGY_WARN then
+      ui:center(wline and 3 or 2, string.format("Мало энергии на этом ПК: %d%%. Подключите питание.", math.floor(pct * 100)), COL.warn)
+    end
+  end
+  if lc.role == "log" then
+    ui:center(6, "ЖУРНАЛ МАГАЗИНА", COL.yel)
+    ui:center(9, "Владелец: коснитесь экрана, чтобы открыть ленту.")
+    if slog then
+      local d = slog:disk()
+      ui:center(13, string.format("Диск: %d%%  свободно %s  (ещё ~%s важных записей)", math.floor((d.pct or 0) * 100), L.fmt(d.free), L.fmt(d.est)), COL.dim)
+    end
+  elseif trade then
     ui:center(6, "ДОБРО ПОЖАЛОВАТЬ В МАГАЗИН!", COL.yel)
     ui:center(9, "Встаньте на плиту PIM перед экраном,")
     ui:center(10, "и меню появится само.")
@@ -929,9 +1312,194 @@ local function idle()
     ui:center(10, "Владелец: коснитесь экрана, чтобы открыть меню.")
   end
   if not me and trade then ui:center(18, "Нет МЭ-интерфейса! Запустите shop_test", COL.bad) end
-  local y = ui.h - 1
-  ui:text(2, y, "ПК-шоп v" .. L.VERSION .. (net and ("  сеть: " .. (lc.role == "main" and ("ПК " .. nodeCount()) or "подключён")) or ""), COL.dim)
+  ui:text(2, ui.h - 1, "ПК-шоп v" .. L.VERSION .. (net and ("  сеть: " .. (lc.role == "main" and ("ПК " .. nodeCount()) or "подключён")) or "") .. "   выход: ⚙ → НАСТРОЙКИ → ВЫЙТИ В OpenOS", COL.dim)
 end
+
+
+function S.admSaver(who)
+  cfg.saver = cfg.saver or Saver.defaults()
+  local presets = { 0x9933FF, 0xFFFFFF, 0x00FFFF, 0xFFFF00, 0xFF3333, 0x33FF33, 0xFF8800, 0x000000 }
+  local function nextCol(c)
+    for i, v in ipairs(presets) do if v == c then return presets[(i % #presets) + 1] end end
+    return presets[1]
+  end
+  while true do
+    local sv = saverCfg()
+    cfg.saver = sv
+    ui:clear("ЗАСТАВКА КАССЫ", who)
+    ui:para(3, 2, ui.w - 6, "Когда на PIM никого нет, на кассе крупные буквы. По умолчанию две строки: WARP SKUP, фиолетовый и белый, с тенью, без подписи снизу.", COL.dim)
+    ui:btn("on", 3, 6, 36, 3, "ПОКАЗЫВАТЬ: " .. (sv.on ~= false and "ДА" or "нет"), sv.on ~= false and COL.ok or COL.btn2)
+    ui:btn("blink", 42, 6, 36, 3, "МИГАНИЕ: " .. (sv.blink ~= false and "ДА" or "выкл"), sv.blink ~= false and COL.ok or COL.btn2)
+    ui:btn("text", 3, 10, 75, 3, "ТЕКСТ: " .. tostring(sv.text or "WARP SKUP"), COL.sel)
+    ui:btn("fill", 3, 14, 36, 3, string.format("ЗАЛИВКА #%06X", sv.fill or 0x9933FF), sv.fill or COL.sel)
+    ui:btn("shadow", 42, 14, 36, 3, string.format("ТЕНЬ #%06X", sv.shadow or 0xFFFFFF), COL.btn)
+    ui:bar({ { "back", "НАЗАД" } })
+    local id = pick(who, 120)
+    if not id or id == "back" then
+      cfgOp({ op = "saver_set", on = sv.on, blink = sv.blink, text = sv.text, fill = sv.fill, shadow = sv.shadow, period = sv.period }, who)
+      return
+    end
+    if id == "on" then sv.on = not (sv.on ~= false)
+    elseif id == "blink" then sv.blink = not (sv.blink ~= false)
+    elseif id == "fill" then sv.fill = nextCol(sv.fill or 0x9933FF)
+    elseif id == "shadow" then sv.shadow = nextCol(sv.shadow or 0xFFFFFF)
+    elseif id == "text" then
+      local q, lang, kb = tostring(sv.text or "WARP SKUP"), "en", true
+      while true do
+        ui:clear("Текст заставки", who)
+        ui:para(3, 3, ui.w - 6, "Латинские буквы, цифры и пробел. Пробел делит на две строки (как WARP SKUP). Максимум 24 знака.")
+        ui:searchBar(q, 7)
+        if kb then ui:keyboard(q, lang, 3) end
+        ui:bar({ { "ok", "ГОТОВО", COL.ok }, { "back", "ОТМЕНА", COL.bad } })
+        local kind, a, b = waitEvent(who, 60, false)
+        local hid
+        if kind == "touch" then hid = ui:hit(a, b)
+        elseif kind == "key" then
+          -- reuse applyChar if present; иначе просто копим печатное
+          if type(applyChar) == "function" then
+            local nq, act = applyChar(q, a, b, 24)
+            if act == "ok" then sv.text = S and (Saver.normalize(nq)) or nq; break
+            elseif act == "esc" then break
+            else q = nq end
+          end
+        end
+        if hid == "ok" or hid == "kOK" then sv.text = Saver.normalize(q); break
+        elseif hid == "back" then break
+        elseif hid == "kb" then kb = not kb
+        elseif hid == "kLANG" then lang = lang == "ru" and "en" or "ru"
+        elseif hid == "kHIDE" then kb = false
+        elseif hid and (hid:sub(1, 2) == "c:" or hid == "kBSP" or hid == "kCLR" or hid == "kSPC") and type(applyKbId) == "function" then
+          q = applyKbId(q, hid, 24)
+        end
+      end
+    end
+  end
+end
+
+function S.admHud(who)
+  lc.hud = lc.hud or Hud.defaults()
+  local h = lc.hud
+  while true do
+    local found = Hud.find()
+    ui:clear("ОЧКИ (Terminal Glasses)", who)
+    ui:text(3, 2, found and "Мост очков найден. Этот ПК будет показывать HUD." or "Мост не найден. Поставьте Terminal Glasses Bridge у Адаптера (мод OpenPeripheral).", found and COL.ok or COL.warn)
+    if hudSt and hudSt.shared then ui:text(3, 3, "Мост без личных поверхностей: HUD виден всем, кто привязал очки к ЭТОМУ мосту. Привяжите только свои очки.", COL.warn) end
+    local tog = {
+      { "on", "HUD", h.on }, { "log", "ЛОГ (важные строки)", h.log }, { "stock", "КОЛИЧЕСТВО ТОВАРА", h.stock },
+      { "faults", "СБОИ / СПОРНО", h.faults }, { "low", "ТОВАР ЗАКАНЧИВАЕТСЯ", h.low },
+      { "deals", "ПОСЛЕДНИЕ 3 СДЕЛКИ", h.deals }, { "energy", "ЭНЕРГИЯ", h.energy }, { "watch", "НАБЛЮДАЕМЫЕ ПРЕДМЕТЫ", h.watch }
+    }
+    for i, t in ipairs(tog) do
+      local col, row = (i - 1) % 2, math.floor((i - 1) / 2)
+      ui:btn(t[1], 2 + col * 39, 5 + row * 2, 37, 2, t[2] .. (t[3] and "  ВКЛ" or "  выкл"), t[3] and COL.ok or COL.btn2)
+    end
+    ui:btn("pos", 2, 14, 25, 2, "МЕСТО: " .. ((Hud.PRESETS[h.pos] or {}).name or h.pos))
+    ui:btn("int", 28, 14, 25, 2, "ОБНОВЛЕНИЕ: " .. tostring(h.interval) .. " с")
+    ui:btn("lowAt", 54, 14, 25, 2, "ПОРОГ: " .. L.fmt(h.lowAt or 16))
+    ui:btn("addw", 2, 17, 25, 2, "+ ПРЕДМЕТ НА ОЧКИ", COL.sel)
+    ui:btn("clrw", 28, 17, 25, 2, "ОЧИСТИТЬ СПИСОК", COL.bad)
+    ui:bar({ { "back", "НАЗАД" } })
+    local id = pick(who, 180)
+    if not id or id == "back" then L.save(LC_PATH, lc); if hudSt then hudSt.force = true end return end
+    if id == "on" then h.on = not h.on
+    elseif id == "log" then h.log = not h.log
+    elseif id == "stock" then h.stock = not h.stock
+    elseif id == "faults" then h.faults = not h.faults
+    elseif id == "low" then h.low = not h.low
+    elseif id == "deals" then h.deals = not h.deals
+    elseif id == "energy" then h.energy = not h.energy
+    elseif id == "watch" then h.watch = not h.watch
+    elseif id == "pos" then
+      local order = { "tl", "tr", "bl", "br" }
+      local nextp = "tl"
+      for i, k in ipairs(order) do if k == h.pos then nextp = order[(i % 4) + 1] end end
+      h.pos = nextp
+    elseif id == "int" then
+      local n = inputNumber(who, false, { title = "Интервал", lines = "Как часто обновлять очки, секунд (1–30)", def = h.interval or 2, min = 1, hard = 30 })
+      if n then h.interval = n end
+    elseif id == "lowAt" then
+      local n = inputNumber(who, false, { title = "Порог", lines = "Подсвечивать товар, если в МЭ меньше стольких штук", def = h.lowAt or 16, min = 0 })
+      if n then h.lowAt = n end
+    elseif id == "addw" then
+      local it = pickME(who, "Какой предмет показать на очках?")
+      if it then h.watchList = h.watchList or {}; h.watchList[#h.watchList + 1] = { id = it.id, dmg = it.dmg, label = it.label } end
+    elseif id == "clrw" then h.watchList = {} end
+  end
+end
+
+function S.logMenu(who)
+  if not C.isOwner(cfg, who) then say(who, "Нет доступа", "Журнал могут смотреть только владельцы магазина.", COL.bad, 8); return end
+  if not slog then say(who, "Нет журнала", "Журнал не открылся. Проверьте диск.", COL.bad); return end
+  local f = { q = "", typ = nil, nick = nil, skip = 0, cls = nil }
+  local lang, kb = "ru", false
+  while true do
+    slog:tick()
+    local lim = math.max(6, ui.h - 10)
+    local page, total = slog:searchPage({ q = f.q, typ = f.typ, nick = f.nick, cls = f.cls, skip = f.skip, limit = lim })
+    local d = slog:disk()
+    ui:clear("ЖУРНАЛ МАГАЗИНА", string.format("диск %d%%  %s/%s", math.floor((d.pct or 0) * 100), L.fmt(d.used), L.fmt(d.total)))
+    if d.blocked or (d.warn or 0) >= 80 then ui:text(2, 2, diskWarnLine() or "", COL.bad) end
+    ui:searchBar(f.q, 3)
+    ui:text(2, 4, "показано " .. #page .. " из " .. L.fmt(total) .. (f.cls == "I" and "  (только важные)" or (f.cls == "N" and "  (только шум)" or "  (все)")), COL.dim)
+    for i, rec in ipairs(page) do
+      local col = (rec.cls == "I" and ((rec.typ == "sporno" or rec.typ == "fraud" or rec.typ == "auth") and COL.bad or COL.text)) or COL.dim
+      ui:text(2, 4 + i, ui:cut(slog:format(rec), ui.w - 2), col)
+    end
+    if kb then ui:keyboard(f.q, lang, 3) end
+    ui:bar({ { "prev", "◄" }, { "next", "►" }, { "imp", "ВАЖНЫЕ", COL.ok }, { "arch", "АРХИВ НА ДИСКЕТУ/ДИСК", COL.warn }, { "back", "ВЫХОД", COL.bad } })
+    local kind, a, b = waitEvent(who, 30, false)
+    local id
+    if kind == "touch" then id = ui:hit(a, b)
+    elseif kind == "key" then
+      local nq, act = applyChar(f.q, a, b, 40)
+      if act == "esc" then if f.q ~= "" then f.q = ""; f.skip = 0 else return end
+      elseif act ~= "ok" then f.q = nq; f.skip = 0 end
+    elseif kind == "clip" then f.q = tostring(a or ""):sub(1, 40); f.skip = 0
+    end
+    if id == "back" then return
+    elseif id == "kb" then kb = not kb
+    elseif id == "kLANG" then lang = lang == "ru" and "en" or "ru"
+    elseif id == "kHIDE" or id == "kOK" then kb = false
+    elseif id and (id:sub(1, 2) == "c:" or id == "kBSP" or id == "kCLR" or id == "kSPC") then f.q = applyKbId(f.q, id, 40); f.skip = 0
+    elseif id == "next" then f.skip = f.skip + lim
+    elseif id == "prev" then f.skip = math.max(0, f.skip - lim)
+    elseif id == "imp" then f.cls = (f.cls == "I") and nil or "I"; f.skip = 0
+    elseif id == "arch" then
+      ui:clear("Архив важных записей", who)
+      ui:para(3, 3, ui.w - 6, "Скопирую ВАЖНЫЕ файлы журнала на дискету или другой диск. Удалю их здесь только после проверки копии. Шум не архивируется. Магазин продолжит работать.")
+      local labels, y = {}, 10
+      for _, v in ipairs(L.volumes()) do
+        if not v.ro and not v.tmp then
+          local path
+          if (v.total or 0) <= 600 * 1024 then path = (v.path and v.path ~= "/" and (v.path:sub(-1) == "/" and v.path or v.path .. "/") or "/")
+          else path = (v.path == "/" or not v.path) and "/home/shop/archive/" or ((v.path:sub(-1) == "/" and v.path or v.path .. "/") .. "shop-archive/") end
+          labels[#labels + 1] = path
+          ui:btn("v" .. #labels, 3, y, ui.w - 6, 2, (v.label ~= "" and v.label or "диск") .. "  свободно " .. L.fmt(v.free) .. "  → " .. path, COL.btn)
+          y = y + 3
+          if y > ui.h - 5 then break end
+        end
+      end
+      ui:bar({ { "back", "ОТМЕНА" } })
+      local ch = pick(who, 120)
+      if ch and ch:sub(1, 1) == "v" then
+        local dest = labels[tonumber(ch:sub(2))]
+        ui:center(8, "Копирую и проверяю…", COL.yel)
+        local copied, err = slog:archive(dest)
+        if not copied then say(who, "Архив", "Не вышло: " .. tostring(err), COL.bad)
+        else
+          ui:clear("Копия проверена", who)
+          ui:para(3, 4, ui.w - 6, "Скопировано файлов: " .. #copied .. " в " .. dest .. "\nУдалить оригиналы с этого ПК? Если не удалите — место не освободится.")
+          ui:bar({ { "yes", "УДАЛИТЬ ОРИГИНАЛЫ", COL.bad }, { "no", "ОСТАВИТЬ", COL.ok } })
+          if pick(who, 120) == "yes" then
+            local ok, e2 = slog:purgeArchived(copied)
+            say(who, "Архив", ok and "Оригиналы удалены, место освобождено." or ("Не удалил: " .. tostring(e2)), ok and COL.ok or COL.bad)
+          else say(who, "Архив", "Копия сохранена, оригиналы на месте.", COL.ok, 6) end
+        end
+      end
+    end
+  end
+end
+
 local function mainLoop()
   local lastWho
   idle()
@@ -939,24 +1507,69 @@ local function mainLoop()
     drain(); periodic()
     local nick = trade and trade:who()
     if nick then
+      saverStop()
       local ok, err = pcall(session, nick)
-      if not ok then if err == "выход" then error(err, 0) end L.log("ОШИБКА сеанса:", err) end
+      if not ok then
+        if err == "выход" then error(err, 0) end
+        if err ~= "left" then L.log("ОШИБКА сеанса:", err) end
+      end
       idle()
     else
       if lastWho then idle() end
-      local ev = table.pack(event.pull(1))
-      if ev[1] == "touch" then
-        local who = ev[6]
+      local kind, a, b, c = waitEvent(nil, saverOn and 0.25 or 1, false)
+      if kind == "timeout" then
+        saverTick()
+      elseif kind == "player_on" then
+        -- главный цикл сразу увидит trade:who() на следующей итерации
+      elseif kind == "touch" then
+        local who = c
         if C.isOwner(cfg, who) and not (trade and trade:who()) then
-          local ok, err = pcall(adminMenu, who)
-          if not ok then if err == "выход" then error(err, 0) end L.log("ОШИБКА меню:", err) end
+          saverStop()
+          local fn = (lc.role == "log") and S.logMenu or adminMenu
+          local ok, err = pcall(fn, who)
+          if not ok then if err == "выход" then error(err, 0) end if err ~= "left" then L.log("ОШИБКА меню:", err) end end
           idle()
         end
-      elseif ev[1] == "modem_message" then onNet(ev)
-      elseif ev[1] == "interrupted" and S.allowExit then error("выход", 0) end
+      end
     end
     lastWho = nick
   end
+end
+
+function S.hudTick()
+  if not hudSt or not lc or not (lc.hud or {}).on then return end
+  local data = { linesI = {}, stock = {}, faults = {}, deals = {}, watch = {} }
+  if slog then
+    for i = #slog.live, 1, -1 do
+      local rec = slog.live[i]
+      if rec.cls == "I" then
+        local line = slog:format(rec)
+        if #data.linesI < (lc.hud.logN or 5) then data.linesI[#data.linesI + 1] = line end
+        if (rec.typ == "buy" or rec.typ == "dep" or rec.typ == "wd" or rec.typ == "sell" or rec.typ == "barter") and #data.deals < 3 then
+          data.deals[#data.deals + 1] = line
+        end
+        if rec.typ == "sporno" or rec.typ == "fraud" or rec.typ == "auth" then data.faults[#data.faults + 1] = line end
+      end
+    end
+    local dw = diskWarnLine(); if dw then data.faults[#data.faults + 1] = dw end
+  end
+  local lowAt = (lc.hud and lc.hud.lowAt) or 16
+  if cfg.goods then
+    for _, e in ipairs(cfg.goods) do
+      local qty = 0
+      if trade then local inf = trade:meInfo(e.fp); qty = inf and inf.qty or 0 end
+      data.stock[#data.stock + 1] = { label = e.fp.label, qty = qty, low = qty <= lowAt }
+    end
+  end
+  if lc.hud.watchList then
+    for _, w in ipairs(lc.hud.watchList) do
+      local qty = 0
+      if trade then local inf = trade:meInfo(w); qty = inf and inf.qty or 0 end
+      data.watch[#data.watch + 1] = { id = w.id, dmg = w.dmg, label = w.label, qty = qty }
+    end
+  end
+  data.energy = Hud.readEnergy()
+  Hud.update(hudSt, lc.hud, cfg.owners, data)
 end
 
 local function start()
@@ -965,10 +1578,11 @@ local function start()
   if not gpu then io.stderr:write("Нужна видеокарта и экран\n"); return end
   ui = U.new(gpu)
   if args[1] == "setup" or not lc or not lc.role then
-    if not setup() then ui:clear(""); return end
+    if not setup() then ui:clear(""); return "выход" end
   end
+  lc = L.load(LC_PATH, nil) or lc
   if lc.role == "main" then cfg = L.load(CFG_PATH, nil) or cfg end
-  -- проверки
+  lc.hud = lc.hud or Hud.defaults()
   local warn = {}
   if countComp("pim") > 1 then warn[#warn + 1] = "К ПК подключено несколько PIM — используется первый." end
   if countComp("me_interface") > 1 then warn[#warn + 1] = "Несколько МЭ-интерфейсов — используется первый." end
@@ -977,33 +1591,68 @@ local function start()
     trade = T.new({ pim = pim, me = me, dirME = lc.dirME, dirPIM = lc.dirPIM, bank = bankCall, jpath = DIR .. "journal.db", cap = cfg.cap, strictME = cfg.strictME ~= false })
   end
   if lc.role == "main" then bank = B.new(DIR .. "bank.db") end
+  slog = Log.new({ dir = lc.logDir, role = lc.role, name = lc.role })
+  if slog and slog.dir and slog.dir ~= lc.logDir then lc.logDir = slog.dir; L.save(LC_PATH, lc) end
+  L.emit = function(typ, fields)
+    fields = fields or {}
+    if not fields.till then fields.till = (lc.role == "main" and "главный") or (lc.role == "log" and "лог") or "касса" end
+    if not slog then return end
+    local ok, err, rec = slog:emit(typ, fields)
+    if rec and rec.seq and net and lc.role == "main" then pcall(net.broadcast, net, "logev", rec) end
+    return ok, err, rec
+  end
   if modem and lc.secret then
     local peers
     if lc.role == "main" then peers = function(from, t) return t == "hello" or cfg.nodes[from] ~= nil end
     else peers = function(from) return from == lc.main end end
-    net = N.new({ modem = modem, port = lc.port or 4711, secret = lc.secret, peers = peers, pull = event.pull, statePath = DIR .. "net.db" })
-  elseif lc.role ~= "main" then warn[#warn + 1] = "Нет сетевой карты — терминал не может связаться с главным ПК." end
+    net = N.new({ modem = modem, port = lc.port or 4711, secret = lc.secret, peers = peers, pull = rawPull, statePath = DIR .. "net.db",
+      onDrop = function(from, why) if slog then slog:authFail(from, why) end end })
+  elseif lc.role ~= "main" then warn[#warn + 1] = "Нет сетевой карты — этот ПК не может связаться с главным." end
   if lc.role ~= "main" then syncCfg() end
   if trade then
-    local ok, sent = trade:recover()
+    local ok = trade:recover()
     if not ok then warn[#warn + 1] = "Есть неотправленные в банк операции — отправим, когда будет связь." end
   end
+  hudSt = Hud.new()
+  if lc.hud.on then pcall(Hud.connect, hudSt); pcall(S.hudTick) end
+  local dw = diskWarnLine(); if dw then warn[#warn + 1] = dw end
   for _, w in ipairs(warn) do L.log("ВНИМАНИЕ:", w) end
   if #warn > 0 then say(nil, "Внимание", table.concat(warn, "\n"), COL.warn, 8) end
   L.log("ЗАПУСК: роль", lc.role, "PIM", pim and "да" or "нет", "МЭ", me and "да" or "нет", "сеть", net and "да" or "нет")
   mainLoop()
 end
-local ok, err = pcall(start)
-if net then net:saveState(); net:close() end
-if ui then pcall(function() ui.gpu.setBackground(0x000000); ui.gpu.setForeground(0xFFFFFF); ui.gpu.fill(1, 1, ui.w, ui.h, " ") end) end
-if not ok and err ~= "выход" then
-  L.log("АВАРИЯ:", err)
-  io.stderr:write("Ошибка шопа: " .. tostring(err) .. "\nПодробности в " .. L.logPath .. "\n")
-  if _G.SHOP_NORESTART ~= true then
-    print("Перезапуск через 5 секунд (Ctrl+C — отменить)…")
-    local okp, ev = pcall(event.pull, 5, "interrupted")
-    if okp and ev == nil then
-      local sh = require("shell"); sh.execute(DIR .. "shop.lua")
+
+local function cleanup()
+  if slog then pcall(slog.close, slog) end
+  if hudSt then pcall(Hud.shutdown, hudSt) end
+  if net then pcall(function() net:saveState(); net:close() end) end
+end
+
+local function bootOnce()
+  local ok, err = pcall(start)
+  cleanup()
+  return ok, err
+end
+
+if _G.SHOP_NORESTART == true then
+  local ok, err = bootOnce()
+  if ui then pcall(function() ui.gpu.setBackground(0x000000); ui.gpu.setForeground(0xFFFFFF); ui.gpu.fill(1, 1, ui.w, ui.h, " ") end) end
+  if not ok and err ~= "выход" and err ~= "left" then
+    L.log("АВАРИЯ:", err)
+    io.stderr:write("Ошибка шопа: " .. tostring(err) .. "\nПодробности в " .. L.logPath .. "\n")
+  end
+else
+  local backoff = 2
+  while true do
+    net, bank, trade, slog, hudSt = nil, nil, nil, nil, nil
+    local ok, err = bootOnce()
+    if ok or err == "выход" then
+      if ui then pcall(function() ui.gpu.setBackground(0x000000); ui.gpu.setForeground(0xFFFFFF); ui.gpu.fill(1, 1, ui.w, ui.h, " ") end) end
+      break
     end
+    L.log("АВАРИЯ:", err, "перезапуск через", backoff, "с")
+    local t0 = computer.uptime()
+    while computer.uptime() - t0 < backoff do rawPull(0.5) end
+    backoff = math.min(30, backoff * 2)
   end
 end

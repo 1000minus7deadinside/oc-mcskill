@@ -1,7 +1,7 @@
 -- shop_lib.lua : общие функции ПК-шопа (OpenComputers 1.7.10, McSkill HiTech)
 -- Файлы, сериализация, атомарная запись, журнал, проверка чисел, сравнение предметов, SHA-256/HMAC.
 local L = {}
-L.VERSION = "1.0"
+L.VERSION = "1.1"
 L.DIR = _G.SHOP_DIR or "/home/shop/"
 
 local okfs, fs = pcall(require, "filesystem")
@@ -42,7 +42,7 @@ end
 function L.ser(v) local o = {}; serv(v, o, 0); return table.concat(o) end
 -- Безопасный разбор: только таблицы, строки, числа, true/false/nil. Никакого load(): кода не исполняем.
 function L.unser(s)
-  if type(s) ~= "string" or #s > 300000 then return nil, "не строка" end
+  if type(s) ~= "string" or #s > (L.MAXSER or 16777216) then return nil, "не строка" end
   local pos, n = 1, #s
   local steps = 0
   local function ws() pos = s:find("[^ \t\r\n]", pos) or n + 1 end
@@ -153,6 +153,48 @@ function L.load(path, default)
     end
   end
   return default
+end
+
+
+function L.checksum(s)
+  s = s or ""
+  local a, b = 1, 0
+  for i = 1, #s do
+    a = (a + s:byte(i)) % 65521
+    b = (b + a) % 65521
+  end
+  return string.format("%08x", a + b * 65521)
+end
+function L.faultPoint(tag)
+  if L.fault then return L.fault(tag) end
+end
+function L.writeChecked(path, data)
+  L.faultPoint("before_write")
+  local payload = "SHOP1\n" .. L.checksum(data) .. "\n" .. data
+  local ok, err = L.writeAtomic(path, payload)
+  L.faultPoint("after_write")
+  return ok, err
+end
+function L.readChecked(path)
+  local s = rawRead(path)
+  if not s or s == "" then return nil, "нет файла" end
+  if s:sub(1, 6) ~= "SHOP1\n" then return nil, "нет подписи", s end
+  local hex, rest = s:match("^SHOP1\n(%x+)\n(.*)$")
+  if not hex then return nil, "плохой заголовок" end
+  if L.checksum(rest) ~= hex:lower() then return nil, "контрольная сумма не совпала" end
+  return rest
+end
+function L.appendChecked(path, data)
+  data = tostring(data or ""):gsub("\n", " ")
+  L.faultPoint("before_append")
+  local line = L.checksum(data) .. " " .. data .. "\n"
+  local f, err = io.open(path, "a")
+  if not f then return false, err end
+  local ok, werr = f:write(line)
+  if f.flush then pcall(f.flush, f) end
+  f:close()
+  L.faultPoint("after_append")
+  return ok and true or false, werr
 end
 
 ---------------------------------------------------------------- журнал (лог) с ротацией
@@ -299,9 +341,147 @@ function L.eq(a, b) -- сравнение без раннего выхода
   return d == 0
 end
 
+
+---------------------------------------------------------------- ники и поиск (кириллица, без учёта регистра)
+function L.lower(s)
+  s = tostring(s or "")
+  local ok, u = pcall(require, "unicode")
+  if ok and u and u.lower then
+    local ok2, r = pcall(u.lower, s)
+    if ok2 and type(r) == "string" then s = r end
+  else
+    s = s:lower()
+  end
+  -- запасной перевод А-Я Ё, если unicode.lower не сработал (чистый Lua)
+  s = s:gsub("\208[\144-\175]", function(c)
+    local b = c:byte(2)
+    if b >= 144 and b <= 159 then return string.char(208, b + 32) end
+    if b >= 160 and b <= 175 then return string.char(209, b - 32) end
+    return c
+  end)
+  s = s:gsub("\208\129", "\209\145")
+  return s
+end
+function L.nickOk(n) return type(n) == "string" and #n >= 1 and #n <= 32 and n:match("^[%w_]+$") ~= nil end
+function L.nickKey(n) return L.nickOk(n) and L.lower(n) or nil end
+-- оценка совпадения: 3 точное, 2 с начала слова, 1 подстрока, nil нет
+function L.searchScore(hay, q)
+  if type(hay) ~= "string" then return nil end
+  if not q or q == "" then return 1 end
+  if hay == q then return 3 end
+  if hay:sub(1, #q) == q then return 2 end
+  local i, sub = 1, false
+  while true do
+    local f = hay:find(q, i, true)
+    if not f then break end
+    local prev = f > 1 and hay:sub(f - 1, f - 1) or ""
+    if prev == "" or prev == " " or prev == "-" or prev == "_" or prev == "." or prev == "/" then return 2 end
+    sub = true
+    i = f + 1
+  end
+  return sub and 1 or nil
+end
+-- индексы list, сначала совпадения с начала слова, потом подстрока. getLow(item,i)->уже lower строка
+function L.searchFilter(list, q, getLow)
+  q = L.lower(q or "")
+  local head, rest = {}, {}
+  if type(list) ~= "table" then return head end
+  for i = 1, #list do
+    if i % 250 == 0 then L.yield() end
+    local s = getLow and getLow(list[i], i) or L.lower(tostring(list[i]))
+    local sc = L.searchScore(s, q)
+    if sc and sc >= 2 then head[#head + 1] = i
+    elseif sc then rest[#rest + 1] = i end
+  end
+  for i = 1, #rest do head[#head + 1] = rest[i] end
+  return head
+end
+function L.stamp()
+  local real = (os.date and os.date("%d.%m.%Y %H:%M:%S")) or ""
+  return real, L.uptime()
+end
+function L.uchr(n)
+  n = tonumber(n) or 0
+  if n < 1 or n > 0x10FFFF then return "" end
+  if n < 128 then return string.char(n) end
+  local ok, u = pcall(require, "unicode")
+  if ok and u and u.char then
+    local ok2, r = pcall(u.char, n)
+    if ok2 and type(r) == "string" then return r end
+  end
+  if n < 0x800 then return string.char(0xC0 + math.floor(n / 64), 0x80 + n % 64) end
+  if n < 0x10000 then return string.char(0xE0 + math.floor(n / 4096), 0x80 + math.floor(n / 64) % 64, 0x80 + n % 64) end
+  return ""
+end
+
+---------------------------------------------------------------- диски / RAID (самый вместительный доступный том)
+function L.volumes()
+  local out = {}
+  local okc, component = pcall(require, "component")
+  local okf, fs = pcall(require, "filesystem")
+  local tmp, boot
+  if computer then tmp, boot = computer.tmpAddress and computer.tmpAddress(), computer.getBootAddress and computer.getBootAddress() end
+  local mounts = {}
+  if okf and fs and fs.mounts then
+    for proxy, path in fs.mounts() do
+      if type(proxy) == "table" and proxy.address then mounts[proxy.address] = path end
+    end
+  end
+  if okc and component and component.list then
+    for addr in component.list("filesystem", true) do
+      local p = component.proxy(addr)
+      if p then
+        local ro = p.isReadOnly and select(2, pcall(p.isReadOnly))
+        if ro == true then ro = true else ro = (type(ro) == "boolean") and ro or false end
+        local tot = p.spaceTotal and select(2, pcall(p.spaceTotal)) or 0
+        local used = p.spaceUsed and select(2, pcall(p.spaceUsed)) or 0
+        if type(tot) ~= "number" then tot = 0 end
+        if type(used) ~= "number" then used = 0 end
+        local label = ""
+        if p.getLabel then label = select(2, pcall(p.getLabel)) or "" end
+        local path = mounts[addr] or (addr == boot and "/") or nil
+        out[#out + 1] = { addr = addr, total = tot, used = used, free = math.max(0, tot - used), ro = ro == true,
+          label = tostring(label or ""), path = path, tmp = addr == tmp, boot = addr == boot }
+      end
+    end
+  end
+  if #out == 0 then
+    -- тесты / нет component: считаем каталог данных
+    out[1] = { addr = "local", total = 16 * 1024 * 1024, used = 0, free = 16 * 1024 * 1024, ro = false, label = "home", path = L.DIR, tmp = false, boot = true }
+  end
+  return out
+end
+function L.bestFS(minTotal)
+  minTotal = minTotal or 600 * 1024 -- дискеты (~512 КБ) как основное хранилище не берём
+  local best
+  for _, v in ipairs(L.volumes()) do
+    if not v.ro and not v.tmp and v.total >= minTotal then
+      if not best or v.free > best.free or (v.free == best.free and v.total > best.total) then best = v end
+    end
+  end
+  if not best then
+    for _, v in ipairs(L.volumes()) do
+      if not v.ro and not v.tmp then if not best or v.free > best.free then best = v end end
+    end
+  end
+  return best
+end
+function L.mountPath(vol)
+  if not vol then return L.DIR end
+  if type(vol.path) == "string" and vol.path ~= "" then
+    if vol.path == "/" then return L.DIR end
+    local p = vol.path
+    if p:sub(-1) ~= "/" then p = p .. "/" end
+    return p .. "shop-logs/"
+  end
+  return L.DIR .. "logs/"
+end
+
 ---------------------------------------------------------------- прочее
 -- Ничего не делает: os.sleep(0) в OpenOS съедает события (касания, ответы сети). Все циклы шопа короткие.
 function L.yield() if _G.SHOP_YIELD then _G.SHOP_YIELD() end end
+-- структурированное событие журнала (главный ПК / лог-ПК). По умолчанию ничего не делает.
+L.emit = function(...) end
 local cnt = 0
 function L.newId()
   cnt = cnt + 1

@@ -10,7 +10,7 @@ local computer = require("computer")
 
 local RAW = "https://raw.githubusercontent.com/1000minus7deadinside/oc-mcskill/main/shop/"
 local HOME = "/home/shop/"
-local FILES = { "shop.lua", "shop_lib.lua", "shop_bank.lua", "shop_net.lua", "shop_trade.lua", "shop_cfg.lua", "shop_ui.lua", "shop_test.lua" }
+local FILES = { "shop.lua", "shop_lib.lua", "shop_bank.lua", "shop_net.lua", "shop_trade.lua", "shop_cfg.lua", "shop_ui.lua", "shop_test.lua", "shop_log.lua", "shop_hud.lua", "shop_saver.lua" }
 local ATTEMPTS = 3
 local CONNECT_TIMEOUT = 20
 local READ_TIMEOUT = 90
@@ -169,10 +169,17 @@ local function main()
   save("/home/bin/shop.lua", 'local f = assert(loadfile("/home/shop/shop.lua")); f(...)\n')
   save("/home/bin/shop_test.lua", 'local f = assert(loadfile("/home/shop/shop_test.lua")); f(...)\n')
   print("")
-  print("Готово. Файлы в " .. HOME)
+  print("Готово. Программа в " .. HOME)
+  print("ВАЖНО: установщик заменил ТОЛЬКО файлы программы.")
+  print("Ваши данные НЕ трогались: local.cfg, shop.cfg, bank.db, journal.db, net.db, логи.")
+  print("Обновление — та же команда wget, данные снова останутся.")
+  print("")
   print("1) Проверка железа:  shop_test")
-  print("2) Первый запуск (мастер настройки на экране):  shop")
-  print("   Перенастроить потом:  shop setup")
+  print("2) Первый запуск (мастер на экране):  shop")
+  print("   Перенастроить роль/сеть:  shop setup  (товары и балансы сохраняются)")
   print("Интернет-карту теперь можно вынуть.")
+  print("")
+  print("Удалить шоп полностью (сотрёт и балансы!):")
+  print("  rm -rf /home/shop /home/bin/shop.lua /home/bin/shop_test.lua")
 end
 main()

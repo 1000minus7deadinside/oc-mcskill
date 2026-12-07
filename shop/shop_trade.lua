@@ -126,7 +126,7 @@ function T:recover()
   for tx, r in pairs(self.j.rec) do
     n = n + 1
     if r.inflight then
-      L.log("СПОРНО: сбой во время переноса tx=" .. tx, r.nick, "шаг до " .. r.inflight .. " шт. не подтверждён, учтено " .. (r.moved or 0))
+      L.emit("sporno", { nick = r.nick, qty = r.moved, msg = "сбой во время переноса, учтено " .. tostring(r.moved or 0) }); L.log("СПОРНО: сбой во время переноса tx=" .. tx, r.nick, "шаг до " .. r.inflight .. " шт. не подтверждён, учтено " .. (r.moved or 0))
     end
     if r.kind == "claim" then
       if (r.moved or 0) > 0 then self:enqueue({ op = "owedone", tx = tx, nick = r.nick, idx = r.idx, id = r.fp.id, delivered = r.moved }) end
@@ -181,7 +181,7 @@ function T:take(nick, fp, want, tx, rec)
   local after = self:scan()
   if after and self:who() == nick then
     local dec = T.count(before, fp) - T.count(after, fp)
-    if dec < credited then L.log("ПОДОЗРЕНИЕ: у", nick, "пропало", dec, "а перенесено", moved, L.key(fp), "tx=" .. tx); credited = math.max(0, dec) end
+    if dec < credited then L.emit("fraud", { nick = nick, item = L.key(fp), msg = "подмена предметов", qty = dec }); L.log("ПОДОЗРЕНИЕ: у", nick, "пропало", dec, "а перенесено", moved, L.key(fp), "tx=" .. tx); credited = math.max(0, dec) end
   end
   local me1 = me0 and self:meInfo(fp)
   if me0 and me1 then
@@ -333,7 +333,7 @@ function T:buy(nick, e, packs, bal)
   local units = packs * e.per
   local tx = L.newId()
   local rec = { kind = "buy", nick = nick, fp = e.fp, want = units }
-  local res, e2 = self:begin(tx, rec, { kind = "buy", nick = nick, price = e.price, per = e.per, units = units, info = e.fp.label })
+  local res, e2 = self:begin(tx, rec, { kind = "buy", nick = nick, price = e.price, per = e.per, units = units, info = e.wd and "wd" or e.fp.label })
   if not res then return { ok = false, msg = e2 } end
   local got, flag = self:give(nick, e.fp, res.units, tx, rec)
   local sent = self:finish(tx, rec, got)

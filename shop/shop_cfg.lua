@@ -5,7 +5,8 @@ local C = {}
 
 function C.default()
   return { ver = 1, name = "ПК ШОП", unit = "эм", owners = {}, money = nil, goods = {}, scupka = {},
-           cap = 2304, strictME = true, nodes = {}, nextId = 1 }
+           cap = 2304, strictME = true, nodes = {}, nextId = 1,
+           saver = { on = true, text = "WARP SKUP", blink = true, fill = 0x9933FF, shadow = 0xFFFFFF, period = 1 } }
 end
 local function fpOk(fp)
   if type(fp) ~= "table" or type(fp.id) ~= "string" or #fp.id > 100 then return nil end
@@ -18,7 +19,12 @@ end
 C.fpOk = fpOk
 local function find(list, id) for i, e in ipairs(list) do if e.id == id then return i, e end end end
 C.find = find
-function C.isOwner(cfg, nick) for _, o in ipairs(cfg.owners) do if o == nick then return true end end return false end
+function C.isOwner(cfg, nick)
+  local k = L.nickKey(nick)
+  if not k then return false end
+  for _, o in ipairs(cfg.owners) do if L.nickKey(o) == k then return true end end
+  return false
+end
 
 -- возвращает true или nil, "ошибка"
 function C.apply(cfg, op)
@@ -79,16 +85,18 @@ function C.apply(cfg, op)
       cfg[key] = v
     elseif key == "cap" then v = L.int(v, 1, 100000); if not v then return nil, "неверное число" end cfg.cap = v
     elseif key == "strictME" then cfg.strictME = v == true
+    elseif key == "minLog" then v = L.int(v, 0, 1000000000); if not v then return nil, "неверное число" end cfg.minLog = v
     else return nil, "неизвестная настройка" end
   elseif k == "owner_add" then
     if type(op.nick) ~= "string" or not op.nick:match("^[%w_]+$") or #op.nick > 32 then return nil, "плохой ник" end
     if not C.isOwner(cfg, op.nick) then cfg.owners[#cfg.owners + 1] = op.nick end
   elseif k == "owner_del" then
     if #cfg.owners <= 1 then return nil, "нельзя удалить последнего владельца" end
-    for i, o in ipairs(cfg.owners) do if o == op.nick then table.remove(cfg.owners, i); break end end
+    local k = L.nickKey(op.nick)
+    for i, o in ipairs(cfg.owners) do if L.nickKey(o) == k then table.remove(cfg.owners, i); break end end
   elseif k == "node_add" then
     if type(op.addr) ~= "string" or #op.addr ~= 36 then return nil, "плохой адрес" end
-    local role = (op.role == "admin" or op.role == "terminal") and op.role or "terminal"
+    local role = (op.role == "admin" or op.role == "terminal" or op.role == "log") and op.role or "terminal"
     cfg.nodes[op.addr] = { role = role, name = tostring(op.name or role):sub(1, 20) }
   elseif k == "node_del" then
     cfg.nodes[tostring(op.addr)] = nil
@@ -107,6 +115,26 @@ function C.apply(cfg, op)
     n.ver = cfg.ver
     for key in pairs(cfg) do cfg[key] = nil end
     for key, v in pairs(n) do cfg[key] = v end
+  elseif k == "saver_set" then
+    cfg.saver = cfg.saver or { on = true, text = "WARP SKUP", blink = true, fill = 0x9933FF, shadow = 0xFFFFFF, period = 1 }
+    local sv = cfg.saver
+    if op.on ~= nil then sv.on = op.on == true end
+    if op.blink ~= nil then sv.blink = op.blink == true end
+    if type(op.text) == "string" then
+      local t = {}
+      for i = 1, #op.text do
+        local c = op.text:sub(i, i)
+        if c:match("%a") then t[#t + 1] = c:upper() elseif c:match("[%d ]") then t[#t + 1] = c end
+        if #t >= 24 then break end
+      end
+      local stext = table.concat(t)
+      if stext:match("%S") then sv.text = stext end
+    end
+    if type(op.fill) == "number" then sv.fill = math.max(0, math.min(0xFFFFFF, math.floor(op.fill))) end
+    if type(op.shadow) == "number" then sv.shadow = math.max(0, math.min(0xFFFFFF, math.floor(op.shadow))) end
+    if op.period ~= nil then
+      local n = L.int(op.period, 1, 10); if n then sv.period = n end
+    end
   else
     return nil, "неизвестная операция"
   end
