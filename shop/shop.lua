@@ -983,6 +983,22 @@ local function admMoney(who)
     if not id or id == "back" then return end
     if id == "add" then
       local it = pickME(who, "Выберите предмет", { confirm = true, sort = "qty", confirmTitle = "Этот предмет — валюта?" })
+      local c1 = C.cur(cfg, "1")
+      if it and c1 and not c1.fp then
+        -- у «Эмов» ещё нет предмета: первый выбранный предмет предлагаем сделать эмами
+        ui:clear("Это предмет для «" .. c1.name .. "»?", who)
+        ui:para(3, 3, ui.w - 6, "У основной валюты «" .. c1.name .. "» ещё не выбран предмет.\n\nСделать «" .. (it.label or "?") .. "» (" .. it.id .. ":" .. it.dmg .. ") предметом для «" .. c1.name .. "»? Цены товаров и балансы считаются в «" .. c1.name .. "».", COL.yel)
+        ui:bar({ { "yes", (c1.name == "Эмы") and "ДА, ЭТО ЭМЫ" or ("ДА, ДЛЯ «" .. c1.name .. "»"), COL.ok }, { "new", "НЕТ, НОВАЯ ВАЛЮТА", COL.btn }, { "back", "ОТМЕНА", COL.bad } })
+        local a = pick(who, 60)
+        if a == "yes" then
+          local ok, err = cfgOp({ op = "cur_set", id = "1", fp = { id = it.id, dmg = it.dmg, nbt = it.nbt, label = it.label } }, who)
+          if ok then
+            L.log("ВАЛЮТЫ:", who, "выбрал предмет валюты", c1.name, ": «" .. (it.label or "?") .. "» (" .. it.id .. ":" .. it.dmg .. ")")
+            say(who, "Готово", "«" .. c1.name .. "» вносятся предметом «" .. (it.label or "?") .. "».", COL.ok, 6)
+          else say(who, "Ошибка", err, COL.bad, 6) end
+          it = nil
+        elseif a ~= "new" then it = nil end
+      end
       if it then
         local name = inputText(who, { title = "Название валюты", def = it.label, maxLen = 30,
           lines = "Как валюта называется для покупателей. По умолчанию — имя предмета." })
