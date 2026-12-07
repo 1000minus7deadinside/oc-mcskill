@@ -191,18 +191,23 @@ end
 ---------------------------------------------------------------- ввод числа (клавиатура + экранные кнопки)
 local function inputNumber(who, watch, o)
   local v = o.def and tostring(o.def) or ""
-  local hint
+  local hint, hintCol
+  local step = math.max(1, o.step or 1)
+  -- быстрые кнопки: в штуках, кратно шагу, не больше максимума, без повторов
+  local quick, seen = {}, {}
+  for _, q in ipairs(o.quick or {}) do
+    local r = math.max(step, math.ceil(q / step) * step)
+    if not seen[r] and r < (o.max or math.huge) and r <= (o.hard or L.MAXN) then seen[r] = true; quick[#quick + 1] = r end
+  end
   local function draw()
     ui:clear(o.title, who)
     local kx = ui.w - 3 * ((ui.small and 5 or 7) + 1)
-    ui:para(2, 3, kx - 4, o.lines or "", COL.text, ui.h - 8)
-    if hint then ui:text(2, ui.h - 4, ui:cut(hint, kx - 3), COL.bad) end
+    ui:para(2, 3, kx - 4, o.lines or "", COL.text, ui.h - 9)
+    if hint then ui:para(2, ui.h - 5, kx - 4, hint, hintCol or COL.bad, 2) end
     ui:keypad(v, kx)
     local bar = { { "ok", "ГОТОВО", COL.ok } }
+    for _, q in ipairs(quick) do bar[#bar + 1] = { "q:" .. q, tostring(q), COL.btn } end
     if o.max then bar[#bar + 1] = { "max", (o.maxLabel or "МАКС") .. " " .. L.fmt(o.max), COL.sel } end
-    for _, q in ipairs(o.quick or {}) do
-      if q < (o.max or math.huge) then bar[#bar + 1] = { "q:" .. q, tostring(q), COL.btn } end
-    end
     bar[#bar + 1] = { "back", "ОТМЕНА", COL.bad }
     ui:bar(bar)
   end
@@ -222,14 +227,30 @@ local function inputNumber(who, watch, o)
     end
     if id == "back" or (kind == "timeout") then return nil, id == "back" and "back" or kind end
     if id == "ok" then
-      local n = L.int(v == "" and 0 or v, o.min or 1, o.rejectOver and (o.hard or L.MAXN) or (o.hard or L.MAXN))
-      if n and o.rejectOver and o.max and n > o.max then
-        hint = o.overMsg and o.overMsg(n) or ("Больше, чем можно: максимум " .. L.fmt(o.max))
+      local raw = tonumber(v == "" and "0" or v)
+      local lo, hi = o.min or 1, o.hard or L.MAXN
+      if o.clamp and raw and o.max and raw > o.max then
+        -- больше, чем можно: подставляем максимум и объясняем почему
+        v = tostring(o.max); hintCol = COL.warn
+        hint = "Больше нельзя: максимум " .. L.fmt(o.max) .. " шт." .. (o.why and (" (" .. o.why .. ")") or "") .. ". Подставлено " .. L.fmt(o.max) .. " — нажмите ГОТОВО."
         draw()
-      elseif n then return n
+      elseif o.clamp and raw and step > 1 and raw >= lo and raw % step ~= 0 then
+        -- не кратно пачке/партии: округляем вниз (минимум — одна пачка)
+        local r = math.max(step, math.floor(raw / step) * step)
+        if o.max and r > o.max then r = math.floor(o.max / step) * step end
+        v = tostring(r); hintCol = COL.warn
+        hint = (o.stepMsg or "Продаётся только по ") .. L.fmt(step) .. " шт. Округлено: " .. L.fmt(raw) .. " → " .. L.fmt(r) .. " шт. Нажмите ГОТОВО."
+        draw()
       else
-      hint = "Нужно целое число от " .. L.fmt(o.min or 1) .. (o.hard and (" до " .. L.fmt(o.hard)) or "")
-      v = ""; draw()
+        local n = L.int(raw, lo, hi)
+        if n and o.rejectOver and o.max and n > o.max then
+          hint = o.overMsg and o.overMsg(n) or ("Больше, чем можно: максимум " .. L.fmt(o.max)); hintCol = COL.bad
+          draw()
+        elseif n then return n
+        else
+          hint = "Нужно целое число от " .. L.fmt(lo) .. (o.hard and (" до " .. L.fmt(o.hard)) or ""); hintCol = COL.bad
+          v = ""; draw()
+        end
       end
     elseif id == "max" then v = tostring(o.max); hint = nil; draw()
     elseif id and id:sub(1, 2) == "q:" then v = id:sub(3); hint = nil; draw()
@@ -240,6 +261,17 @@ local function inputNumber(who, watch, o)
     end
   end
 end
+-- предупреждение перед выдачей больше 64 предметов (покупка, вывод, оплата скупки предметами)
+local INV_WARN = "Убедитесь, что у вас есть место в инвентаре. Если места нет, предметы выпадут, и вернуть их будет проблематично."
+local function invWarn(who, items)
+  if (items or 0) <= 64 then return true end
+  ui:clear("ВНИМАНИЕ: МЕСТО В ИНВЕНТАРЕ", who)
+  ui:center(4, "Вы получите " .. L.fmt(items) .. " шт. — это больше одного стака (64).", COL.yel)
+  ui:para(4, 7, ui.w - 8, INV_WARN, COL.bad, ui.h - 11)
+  ui:bar({ { "go", "ПРОДОЛЖИТЬ", COL.ok }, { "no", "ОТМЕНА", COL.bad } })
+  return pick(who, 60, true, { confirm = true }) == "go"
+end
+S.INV_WARN = INV_WARN
 
 ---------------------------------------------------------------- список с листанием, поиском и клавиатурой
 -- o: title, count, row(i)->text,color, label(i)->строка для поиска, extra, header, empty, right, search, noKb
@@ -710,7 +742,7 @@ local function admGoodEdit(who, e)
       if pick(who, 60) == "yes" then local ok, err = cfgOp({ op = "good_del", id = e.id }, who); if not ok then say(who, "Ошибка", err, COL.bad) end return end
     else
       local names = { price = "Цена за пачку (" .. cfg.unit .. ")", per = "Сколько штук в одной пачке", keep = "Сколько штук всегда оставлять в МЭ (0 — продавать всё)", max = "Максимум штук за одну покупку (0 — без лимита)" }
-      local n = inputNumber(who, false, { title = names[id], lines = names[id], min = (id == "per") and 1 or 0, def = (id == "max" and (e.max or 0)) or e[id] })
+      local n = inputNumber(who, false, { title = names[id], lines = names[id], min = (id == "per") and 1 or 0, def = (id == "max" and (e.max or 0)) or e[id], quick = id ~= "price" and { 1, 16, 64 } or nil })
       if n then
         local ok, err = cfgOp({ op = "good_set", id = e.id, field = id, value = n }, who)
         if not ok then say(who, "Ошибка", err, COL.bad) else local _, ne = C.find(cfg.goods, e.id); e = ne or e end
@@ -731,7 +763,7 @@ local function admGoods(who)
     elseif act == "add" then
       local it = pickME(who, "Выберите предмет", { confirm = true, sort = "qty", confirmTitle = "Этот предмет — товар?" })
       if it then
-        local per = inputNumber(who, false, { title = "Пачка", lines = it.label .. "\n\nСколько штук продавать одной пачкой? (1 — поштучно, 64 — стаком)", def = 1, hard = 2304 })
+        local per = inputNumber(who, false, { title = "Пачка", lines = it.label .. "\n\nСколько штук продавать одной пачкой? (1 — поштучно, 64 — стаком)", def = 1, hard = 2304, quick = { 1, 16, 64 } })
         local price = per and inputNumber(who, false, { title = "Цена", lines = it.label .. "\n\nЦена за пачку " .. per .. " шт. в " .. cfg.unit .. " (0 — бесплатно)", min = 0 })
         if per and price then
           local ok, err = cfgOp({ op = "good_add", fp = { id = it.id, dmg = it.dmg, label = it.label }, tag = it.tag, price = price, per = per }, who)
@@ -763,7 +795,7 @@ local function askPayOption(who, label, lot)
     if a then return { kind = "bal", amount = a, cur = cur } end
   elseif kind == "item" then
     local y = pickME(who, "Выберите предмет", { confirm = true, sort = "qty", confirmTitle = "Этим предметом платить?" })
-    local a = y and inputNumber(who, false, { title = "Оплата", lines = "Сколько штук «" .. y.label .. "» давать за партию " .. lot .. " шт.?" })
+    local a = y and inputNumber(who, false, { title = "Оплата", lines = "Сколько штук «" .. y.label .. "» давать за партию " .. lot .. " шт.?", quick = { 1, 16, 64 } })
     local keep = a and inputNumber(who, false, { title = "Запас", lines = "Сколько «" .. y.label .. "» всегда оставлять в МЭ (не отдавать)? 0 — можно отдать всё", min = 0, def = 0 })
     if a and keep then return { kind = "item", amount = a, fp = { id = y.id, dmg = y.dmg, label = y.label }, keep = keep } end
   end
@@ -786,7 +818,7 @@ local function admScOption(who, eid, idx)
       if ok then return end
       say(who, "Нельзя", err, COL.bad, 6)
     elseif id == "amount" or id == "keep" then
-      local n = inputNumber(who, false, { title = "Изменить", lines = "Новое значение", min = id == "amount" and 1 or 0, def = p[id] or 0 })
+      local n = inputNumber(who, false, { title = "Изменить", lines = id == "amount" and "Сколько платить за одну партию (штук предмета или единиц валюты)?" or "Сколько предметов оплаты всегда оставлять в МЭ? 0 — можно отдать всё", min = id == "amount" and 1 or 0, def = p[id] or 0, quick = { 1, 16, 64 } })
       if n then
         local ok, err = cfgOp({ op = "sc_set", id = eid, field = id, value = n, idx = idx }, who)
         if not ok then say(who, "Ошибка", err, COL.bad) end
@@ -829,7 +861,7 @@ local function admScEdit(who, e)
       if pick(who, 60) == "yes" then cfgOp({ op = "sc_del", id = eid }, who); return end
     else
       local cur = { lot = e.lot, maxTotal = e.maxTotal, stopAt = e.stopAt }
-      local n = inputNumber(who, false, { title = "Изменить", lines = "Новое значение (0 — без ограничения, где можно)", min = id == "lot" and 1 or 0, def = cur[id] })
+      local n = inputNumber(who, false, { title = "Изменить", lines = "Новое значение (0 — без ограничения, где можно)", min = id == "lot" and 1 or 0, def = cur[id], quick = { 1, 16, 64 } })
       if n then
         local ok, err = cfgOp({ op = "sc_set", id = eid, field = id, value = n }, who)
         if not ok then say(who, "Ошибка", err, COL.bad) end
@@ -868,7 +900,7 @@ local function admScupka(who)
       if src == "me" then it = pickME(who, "Выберите предмет", { confirm = true, sort = "qty", confirmTitle = "Этот предмет скупать?" }) elseif src == "inv" then it = itemFromSlot1(who) end
       if it and it.tag and not it.nbt then say(who, "Нельзя", "У предмета есть NBT — такие не скупаем (подделки).", COL.bad); it = nil end
       if it then
-        local lot = inputNumber(who, false, { title = "Партия", lines = it.label .. "\n\nСколько штук магазин берёт за одну партию? (например 64)", def = 64, hard = 2304 })
+        local lot = inputNumber(who, false, { title = "Партия", lines = it.label .. "\n\nСколько штук магазин берёт за одну партию? (например 64)", def = 64, hard = 2304, quick = { 1, 16, 64 } })
         local pay = lot and askPayOption(who, it.label, lot)
         local maxTotal = pay and inputNumber(who, false, { title = "Лимит", lines = "Сколько штук скупить ВСЕГО, потом стоп? 0 — без лимита", min = 0, def = 0 })
         local stopAt = maxTotal and inputNumber(who, false, { title = "Потолок склада", lines = "Не скупать, если в МЭ уже лежит столько штук или больше. 0 — без ограничения", min = 0, def = 0 })
@@ -1102,7 +1134,7 @@ local function admNet(who)
     if not id or id == "back" then return end
     if id == "pair" then
       local ok, err = cfgOp({ op = "pair" }, who)
-      say(who, "Добавление ПК", ok and ("3 минуты главный ПК принимает новые ПК. На новом ПК запустите  shop setup , выберите ЕЩЁ ОДИН ПК и введите код сети: " .. tostring(lc.secret)) or err, ok and COL.ok or COL.bad, 30)
+      say(who, "Добавление ПК", ok and ("3 минуты главный ПК принимает новые ПК. На новом ПК запустите shop setup, выберите ЕЩЁ ОДИН ПК и введите код сети: " .. tostring(lc.secret)) or err, ok and COL.ok or COL.bad, 30)
     elseif id == "del" then
       ui:clear("Удалить все ПК из сети?", who); ui:para(3, 4, ui.w - 6, "Терминалы перестанут работать, пока их не добавят снова. Удобно, если код сети мог утечь (тогда ещё и смените код: shop setup на главном ПК).")
       ui:bar({ { "yes", "ДА", COL.bad }, { "no", "НЕТ" } })
@@ -1280,8 +1312,9 @@ local function custBuyItem(nick, e, bal, bals)
   if bestMoney < max then max = bestMoney; why = "не хватает баланса ни в одной валюте" end
   if max < 1 then say(nick, e.fp.label, "Сейчас купить нельзя: " .. why, COL.bad, 10, true); return end
   local n = inputNumber(nick, true, { title = "Купить: " .. e.fp.label, max = max * e.per, hard = trade.cap,
+    step = e.per, stepMsg = "Продаётся только пачками по ", clamp = true, why = why, quick = { 1, 16, 64 },
     lines = "Цена: " .. pricesText(e) .. " за " .. e.per .. " шт.\nВ наличии: " .. L.fmt(stock) .. " шт.\n" ..
-    "\nМожно купить максимум " .. L.fmt(max * e.per) .. " шт. (" .. why .. ")" .. (e.per > 1 and ("\n\nКоличество кратно " .. e.per) or "") .. "\n\nВведите сколько штук купить:" })
+    "\nМожно купить максимум " .. L.fmt(max * e.per) .. " шт. (" .. why .. ")" .. (e.per > 1 and ("\n\nПродаётся пачками по " .. e.per .. " шт. — число округлится вниз до кратного " .. e.per .. ".") or "") .. "\n\nСколько штук купить? Наберите число справа или нажмите кнопку внизу." })
   if not n then return end
   local packs = math.floor(n / e.per)
   if packs > max then
@@ -1300,6 +1333,7 @@ local function custBuyItem(nick, e, bal, bals)
   ui:para(3, 4, ui.w - 6, e.fp.label .. "\n" .. L.fmt(packs * e.per) .. " шт. за " .. L.fmt(cost) .. " " .. short, COL.yel)
   ui:bar({ { "yes", "КУПИТЬ", COL.ok }, { "no", "ОТМЕНА", COL.bad } })
   if pick(nick, 60, true, { confirm = true }) ~= "yes" then return end
+  if not invWarn(nick, packs * e.per) then return end
   ui:clear("Выдаю…", nick); ui:center(10, "Не сходите с PIM", COL.yel)
   local be = {}
   for k, v in pairs(e) do be[k] = v end
@@ -1329,7 +1363,7 @@ local function chooseSellOption(nick, e, lots)
   if #opts == 1 then
     local st = trade:optionStatus(nick, e, lots)[1]
     if st and not st.ok then
-      say(nick, "Скупка", "Не хватает на складе, макс. " .. L.fmt((st.lots or 0) * e.lot) .. " шт.", COL.warn, 8, true)
+      say(nick, "Скупка", (st.why == "space" and "В инвентаре нет места для оплаты. Освободите место и попробуйте снова." or ("У магазина не хватает оплаты: можно сдать максимум " .. L.fmt((st.lots or 0) * e.lot) .. " шт.")), COL.warn, 8, true)
       return nil
     end
     return 1, T.snapshot(e, 1)
@@ -1347,7 +1381,7 @@ local function chooseSellOption(nick, e, lots)
       local txt = rewardText(st.pay, lots)
       if not st.ok then
         local mx = (st.lots or 0) * e.lot
-        txt = txt .. "  —  " .. (st.why == "space" and "нет места для оплаты" or ("не хватает на складе, макс. " .. L.fmt(mx)))
+        txt = txt .. "  —  " .. (st.why == "space" and "нет места для оплаты" or ("у магазина не хватает оплаты, макс. " .. L.fmt(mx) .. " шт."))
       end
       ui:btn("so:" .. i, 2 + col * (bw + 1), 4 + row * (bh + 1), bw, bh, txt, st.ok and COL.ok or COL.btn2)
     end
@@ -1357,7 +1391,7 @@ local function chooseSellOption(nick, e, lots)
     local k = tonumber(id:match("^so:(%d+)$"))
     if k and status[k] then
       if status[k].ok then return k, T.snapshot(e, k) end
-      say(nick, "Недоступно", "Этот вариант сейчас недоступен: не хватает на складе.", COL.warn, 5, true)
+      say(nick, "Недоступно", (status[k].why == "space" and "Этот вариант сейчас недоступен: в инвентаре нет места для оплаты." or "Этот вариант сейчас недоступен: у магазина не хватает оплаты."), COL.warn, 5, true)
     end
   end
 end
@@ -1373,7 +1407,9 @@ local function custSell(nick)
     if max < 1 then say(nick, e.fp.label, "Сдать нельзя: " .. why .. "\nПринимаются только целые партии по " .. e.lot .. " шт., без зачарований и переименований.", COL.bad, 10, true)
     else
       local n = inputNumber(nick, true, { title = "Сдать: " .. e.fp.label, max = max * e.lot, hard = trade.cap,
-        lines = "За каждые " .. e.lot .. " шт. вы получите " .. payText(e) .. "\nУ вас подходящих: " .. L.fmt(have) .. " шт.\nМожно сдать: " .. L.fmt(max * e.lot) .. " шт. (" .. why .. ")\n\nСколько штук сдать?" })
+        step = e.lot, stepMsg = "Принимаем только партиями по ", clamp = true, why = why, quick = { 1, 16, 64 },
+        lines = "За каждые " .. e.lot .. " шт. вы получите " .. payText(e) .. "\nУ вас подходящих: " .. L.fmt(have) .. " шт.\nМожно сдать: " .. L.fmt(max * e.lot) .. " шт. (" .. why .. ")" ..
+        (e.lot > 1 and ("\n\nПринимаем партиями по " .. e.lot .. " шт. — число округлится вниз до кратного " .. e.lot .. ".") or "") .. "\n\nСколько штук сдать? Наберите число справа или нажмите кнопку внизу." })
       if n then
         local lots = math.floor(n / e.lot)
         if lots > max then lots = max end
@@ -1385,7 +1421,7 @@ local function custSell(nick)
             ui:clear("Подтвердите", nick)
             ui:para(3, 4, ui.w - 6, "Сдать " .. L.fmt(lots * e.lot) .. " шт. «" .. e.fp.label .. "»\nи получить " .. rewardText(p, lots), COL.yel)
             ui:bar({ { "yes", "СДАТЬ", COL.ok }, { "no", "ОТМЕНА", COL.bad } })
-            if pick(nick, 60, true, { confirm = true }) == "yes" then
+            if pick(nick, 60, true, { confirm = true }) == "yes" and (p.kind ~= "item" or invWarn(nick, lots * p.amount)) then
               ui:clear("Принимаю…", nick); ui:center(10, "Не сходите с PIM", COL.yel)
               result(nick, trade:sell(nick, e, lots, nil, optIdx, shown))
             end
@@ -1413,10 +1449,10 @@ end
 local function custDepositCurrency(nick, c)
   local have = countHeld(c.fp)
   if have < 1 then say(nick, "Нет", "В инвентаре нет «" .. (c.fp.label or "") .. "». Подделки, переименованные и повреждённые не принимаются.", COL.warn, 8, true); return end
-  local n = inputNumber(nick, true, { title = "ВНЕСТИ: " .. c.name, max = math.min(have, trade.cap), maxLabel = "ВСЁ", quick = { 64, 10 },
+  local n = inputNumber(nick, true, { title = "ВНЕСТИ: " .. c.name, max = math.min(have, trade.cap), maxLabel = "ВСЁ", quick = { 1, 16, 64 },
     rejectOver = true, hard = L.MAXN,
     overMsg = function() return "У вас только " .. L.fmt(have) .. ". Больше внести нельзя." end,
-    lines = heldText(c, have) .. "\n\nСколько внести? Введите число или нажмите ВСЁ." })
+    lines = heldText(c, have) .. "\n\nСколько внести? Наберите число справа или нажмите кнопку внизу." })
   if not n then return end
   ui:clear("Подтвердите внесение", nick)
   ui:center(6, "Внесённую валюту вернуть нельзя.", COL.bad)
@@ -1451,10 +1487,11 @@ local function custWithdraw(nick, bal)
   local e = { fp = m.fp, price = 1, per = 1, keep = 0, wd = true, cur = "1" }
   local max, why = trade:buyLimit(nick, e, bal)
   if max < 1 then say(nick, "ВЫВЕСТИ", "Сейчас вывести нельзя: " .. why, COL.bad, 8, true); return end
-  local n = inputNumber(nick, true, { title = "ВЫВЕСТИ ДЕНЬГИ", max = max, hard = trade.cap,
-    lines = "Баланс: " .. L.fmt(bal) .. " " .. cfg.unit .. "\n1 шт. «" .. m.fp.label .. "» = " .. m.value .. " " .. cfg.unit .. "\nМожно вывести: " .. L.fmt(max) .. " шт. (" .. why .. ")\n\nСколько штук выдать?" })
+  local n = inputNumber(nick, true, { title = "ВЫВЕСТИ ДЕНЬГИ", max = max, hard = trade.cap, clamp = true, why = why, quick = { 1, 16, 64 },
+    lines = "Баланс: " .. L.fmt(bal) .. " " .. cfg.unit .. "\n1 шт. «" .. m.fp.label .. "» = " .. m.value .. " " .. cfg.unit .. "\nМожно вывести: " .. L.fmt(max) .. " шт. (" .. why .. ")\n\nСколько штук выдать? Наберите число справа или нажмите кнопку внизу." })
   if not n then return end
   if n > max then n = max end
+  if not invWarn(nick, n) then return end
   ui:clear("Выдаю деньги…", nick); ui:center(10, "Не сходите с PIM", COL.yel)
   result(nick, trade:buy(nick, e, n, bal))
 end
@@ -1537,7 +1574,11 @@ local function session(nick)
         custWithdraw(nick, bal)
       elseif id == "owed" then
         local r = bankCall({ op = "owed", nick = nick })
-        if r and r.ok then result(nick, trade:claim(nick, r.list)) end
+        if r and r.ok then
+          local tot = 0
+          for _, d in ipairs(r.list or {}) do tot = tot + (d.qty or 0) end
+          if invWarn(nick, tot) then result(nick, trade:claim(nick, r.list)) end
+        end
       end
     end
   end
@@ -1570,7 +1611,7 @@ local function detectDirs(owner)
             local ok3, r3 = pcall(me.exportItem, L.fingerprint(s), OPP[d], 1)
             local n = ok3 and type(r3) == "table" and r3.size or (ok3 and r3) or 0
             if n == 1 then found = d; break end
-            say(owner, "Внимание", "Предмет ушёл в сторону " .. d .. ", но МЭ не вернула его в PIM. Скорее всего там стоит не МЭ-интерфейс (сундук?). Заберите предмет оттуда.", COL.bad, 30)
+            say(owner, "Внимание", "Предмет ушёл в сторону " .. d .. ", но МЭ не вернула его в PIM. Скорее всего, там стоит не МЭ-интерфейс (сундук?). Заберите предмет оттуда.", COL.bad, 30)
             return nil
           end
         end
@@ -1617,7 +1658,7 @@ local function setup()
     C.apply(cfg, { op = "owner_add", nick = owner })
     newlc.secret = (imp and imp.net and imp.net.secret) or (lc and lc.secret) or string.format("%06d%06d", math.random(0, 999999), math.random(0, 999999))
   else
-    if not modem then say(owner, "Нужна сетевая карта", "Вставьте сетевую карту (Network Card) и соедините этот ПК кабелем с главным. Потом запустите  shop setup  ещё раз.", COL.bad, 60); return false end
+    if not modem then say(owner, "Нужна сетевая карта", "Вставьте сетевую карту (Network Card) и соедините этот ПК кабелем с главным. Потом запустите shop setup ещё раз.", COL.bad, 60); return false end
     newlc.secret = (imp and imp.net and imp.net.secret) or codeInput(owner)
     if not newlc.secret then return false end
     newlc.port = (imp and imp.net and L.int(imp.net.port, 1, 65535)) or 4711
@@ -1829,7 +1870,7 @@ function S.admHud(who)
   while true do
     local found = Hud.find()
     ui:clear("ОЧКИ (Terminal Glasses)", who)
-    ui:text(3, 2, found and "Мост очков найден. Этот ПК будет показывать HUD." or "Мост не найден. Поставьте Terminal Glasses Bridge у Адаптера (мод OpenPeripheral).", found and COL.ok or COL.warn)
+    ui:text(3, 2, found and "Мост очков найден. Этот ПК будет показывать HUD." or "Мост не найден. Поставьте Terminal Glasses Bridge вплотную к адаптеру (мод OpenPeripheral).", found and COL.ok or COL.warn)
     if hudSt and hudSt.shared then ui:text(3, 3, "Мост без личных поверхностей: HUD виден всем, кто привязал очки к ЭТОМУ мосту. Привяжите только свои очки.", COL.warn) end
     local tog = {
       { "on", "HUD", h.on }, { "log", "ЛОГ (важные строки)", h.log }, { "stock", "КОЛИЧЕСТВО ТОВАРА", h.stock },

@@ -15,7 +15,7 @@ local kinds = {}
 for addr, kind in component.list() do kinds[kind] = (kinds[kind] or 0) + 1 end
 local function has(k) return (kinds[k] or 0) > 0 end
 local need = {
-  { "gpu", "видеокарта (лучше 2-3 уровня)" }, { "screen", "экран (2-3 уровня, сенсорный)" },
+  { "gpu", "видеокарта (лучше 2–3 уровня)" }, { "screen", "экран (2–3 уровня, сенсорный)" },
   { "pim", "PIM через адаптер+МФУ (только для кассы)" }, { "me_interface", "МЭ-интерфейс через адаптер (для кассы и списка МЭ)" },
   { "modem", "сетевая карта (если ПК больше одного)" }, { "filesystem", "диск" },
 }

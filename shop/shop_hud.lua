@@ -4,10 +4,10 @@ local L = require("shop_lib")
 local H = {}
 H.TYPE_NAMES = { "openperipheral_bridge", "glassesbridge", "glasses_bridge", "openperipheral_glassesbridge" }
 H.PRESETS = {
-  tl = { name = "верх-лево", ah = "left", av = "top", x = 4, y = 4 },
-  tr = { name = "верх-право", ah = "right", av = "top", x = 4, y = 4 },
-  bl = { name = "низ-лево", ah = "left", av = "bottom", x = 4, y = 4 },
-  br = { name = "низ-право", ah = "right", av = "bottom", x = 4, y = 4 },
+  tl = { name = "слева сверху", ah = "left", av = "top", x = 4, y = 4 },
+  tr = { name = "справа сверху", ah = "right", av = "top", x = 4, y = 4 },
+  bl = { name = "слева снизу", ah = "left", av = "bottom", x = 4, y = 4 },
+  br = { name = "справа снизу", ah = "right", av = "bottom", x = 4, y = 4 },
 }
 function H.defaults()
   return {

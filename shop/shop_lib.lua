@@ -1,7 +1,7 @@
 -- shop_lib.lua : общие функции ПК-шопа (OpenComputers 1.7.10, McSkill HiTech)
 -- Файлы, сериализация, атомарная запись, журнал, проверка чисел, сравнение предметов, SHA-256/HMAC.
 local L = {}
-L.VERSION = "1.3"
+L.VERSION = "1.3.1"
 L.DIR = _G.SHOP_DIR or "/home/shop/"
 
 local okfs, fs = pcall(require, "filesystem")

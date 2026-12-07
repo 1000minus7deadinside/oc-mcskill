@@ -50,7 +50,11 @@ function U:wrap(s, width)
   local out = {}
   for para in (tostring(s) .. "\n"):gmatch("([^\n]*)\n") do
     local line = ""
+    -- «1 000 000» не разрываем между строками
+    local prev
+    repeat prev = para; para = para:gsub("(%d) (%d%d%d)", "%1\1%2") until para == prev
     for word in para:gmatch("%S+") do
+      word = word:gsub("\1", " ")
       if line == "" then line = word
       elseif unicode.len(line) + 1 + unicode.len(word) <= width then line = line .. " " .. word
       else out[#out + 1] = line; line = word end

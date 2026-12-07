@@ -31,7 +31,7 @@ local function looksLikeHtmlOrMissing(data)
   end
   local head = data:sub(1, 200):lower()
   if head:find("<html", 1, true) or head:find("<!doctype", 1, true) then
-    return true, "сервер вернул HTML, а не файл (проверь ссылку и интернет)"
+    return true, "сервер вернул HTML, а не файл (проверьте ссылку и интернет)"
   end
   return false
 end
@@ -39,13 +39,13 @@ end
 local function checkInternet()
   if not component.isAvailable("internet") then
     print("Нет интернет-карты.")
-    print("Вставь Internet Card в корпус и перезагрузи машину командой reboot.")
+    print("Вставьте Internet Card в корпус и перезагрузите машину командой reboot.")
     print("На сервере в конфиге OpenComputers должен быть разрешён HTTP/HTTPS.")
     return false
   end
   if not component.internet or not component.internet.request then
     print("Интернет-карта видна, но метод request недоступен.")
-    print("Проверь, что на сервере в конфиге OpenComputers разрешён интернет (HTTP/HTTPS).")
+    print("Проверьте, что на сервере в конфиге OpenComputers разрешён интернет (HTTP/HTTPS).")
     return false
   end
   return true
