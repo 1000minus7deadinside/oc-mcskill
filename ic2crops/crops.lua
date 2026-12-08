@@ -1,4 +1,4 @@
--- crops.lua : робот для вывода и прокачки семян IC2 (OpenComputers 1.7.10, McSkill HiTech). Версия 2.0
+-- crops.lua : робот для вывода и прокачки семян IC2 (OpenComputers 1.7.10, McSkill HiTech). Версия 2.0.1
 -- Запуск:  crops          — меню целей (или продолжение начатой цели)
 --          crops run      — то же;  crops help — все команды
 -- Робот засаживает всё поле шахматкой (Р — родители, К — двойные палки), качает статы до цели
@@ -17,7 +17,7 @@ local function loadLib()
 end
 local L = loadLib()
 local D = L.D
-local VERSION = L.VERSION or "2.0"
+local VERSION = L.VERSION or "2.0.1"
 
 ---------------------------------------------------------------- настройки
 local cfg
@@ -388,7 +388,11 @@ local function plantHere(c, s, slot)
   local m = effMode()
   if m == "full" then
     if s2.kind == "crop" then
-      st.cells[c.key] = { id = s2.id, gr = s2.gr, ga = s2.ga, re = s2.re, planted = L.now(), size = s2.size }
+      st.cells[c.key] = { id = s2.id, gr = s2.gr, ga = s2.ga, re = s2.re, planted = L.now(), size = s2.size,
+        confirmed = (b and b.id == target() and s2.id == target()) or nil }
+      if b and b.id and b.id ~= s2.id then
+        L.log("!! Мешок был записан как «" .. D.ru(b.id) .. "», а выросло «" .. D.ru(s2.id) .. "» — верю сканеру.")
+      end
       L.log(string.format("Посадил %s в %s: Gr%s Ga%s Re%s", D.ru(s2.id), c.key, tostring(s2.gr), tostring(s2.ga), tostring(s2.re)))
       save()
       return true
@@ -398,8 +402,11 @@ local function plantHere(c, s, slot)
     return false
   end
   -- резервный режим: проверить нельзя, верим
+  -- мешок с подтверждённым видом цели: клетка сразу записывается как цель (не «неизвестный» и не тростник по дропу)
+  local conf = (b and b.id ~= nil and b.id == target()) or false
   st.cells[c.key] = { planted = L.now(), assumed = b and b.id, gr = b and b.gr, ga = b and b.ga, re = b and b.re,
-    fscore = b and b.fscore, src = b and b.src or "item" }
+    fscore = b and b.fscore, src = b and b.src or "item",
+    id = conf and b.id or nil, firstDrop = conf and L.now() or nil, confirmed = conf or nil }
   if b and b.gr then st.cells[c.key].stats = true end
   L.log("Посадил (без проверки вида) в " .. c.key)
   save()
@@ -412,37 +419,64 @@ local function pickSeeds(info)
   return newBagsFrom(diff, info)
 end
 
--- оценка родителя цели (чужой вид = -10000: его меняем первым)
+-- оценка родителя цели. Вид цели -> настоящая оценка; чужой вид = -10000 (меняем первым);
+-- «неизвестно что» (нет id, не подтверждено) = -9000: тоже не цель, меняется раньше родителей цели.
 local function parentScore(r)
   if not r or not (r.id or r.planted) then return nil end
   local id = r.id or r.assumed
-  if id and id ~= target() then return -10000 end
+  if id == nil then return -9000 end
+  if id ~= target() then return -10000 end
   if r.gr then return score(r) end
   return r.fscore or -5000
 end
--- посадить мешок из слота: в пустую Р-клетку (ближе к центру), иначе вместо худшего родителя,
--- если мешок лучше (чужой вид заменяется всегда). known = у мешка есть оценка (статы или скорость роста).
-local function replaceParent(slot, newScore, back, known)
-  local dest, destSc
+-- сколько родителей-предков (напр. тростник для резинового) нужно держать в поле для дальнейшего открытия
+local function keepAncestors()
+  local n = 0
+  for _, c in ipairs(F.porder) do if inLimit(c) then n = n + 1 end end
+  local k = tonumber(cfg.keepAncestors) or 12
+  return math.max(2, math.min(k, math.floor(n / 2)))
+end
+-- куда посадить мешок цели. Порядок: пустая Р-клетка -> не-цель (чужой/неизвестный вид, но предков остаётся не меньше
+-- keepAncestors) -> худший родитель-цель, только если мешок точно лучше.
+-- Возвращает клетку, либо nil и причину: "ancestors" (предки удерживаются), "better" (все родители уже цель и не хуже).
+local function pickParentCell(newScore, known)
+  local anc = 0
   for _, c in ipairs(F.porder) do
     if inLimit(c) then
       local r = st.cells[c.key]
-      if not r or not (r.id or r.planted) then dest = c; break end
+      if not r or not (r.id or r.planted) then return c, "empty" end
+      local id = r.id or r.assumed
+      if id ~= target() and (id == nil or allowedParent(id)) then anc = anc + 1 end
     end
   end
-  if not dest then
-    for _, c in ipairs(F.porder) do
-      if inLimit(c) then
-        local sc = parentScore(st.cells[c.key])
-        if sc and (destSc == nil or sc < destSc) then dest, destSc = c, sc end
+  local keepN = keepAncestors()
+  local best, bestSc, held
+  for _, c in ipairs(F.porder) do
+    if inLimit(c) then
+      local r = st.cells[c.key]
+      local sc = parentScore(r)
+      if sc then
+        local id = r.id or r.assumed
+        local ok
+        if id == target() then
+          ok = known and newScore ~= nil and newScore > sc
+        elseif (id == nil or allowedParent(id)) and anc <= keepN then
+          ok = false; held = true
+        else
+          ok = true
+        end
+        if ok and (bestSc == nil or sc < bestSc) then best, bestSc = c, sc end
       end
     end
-    if not dest then return false end
-    if destSc > -10000 then
-      -- меняем родителя цели только на мешок, который точно лучше
-      if not known or not newScore or newScore <= destSc then return false end
-    end
   end
+  if best then return best, "replace" end
+  return nil, held and "ancestors" or "better"
+end
+-- посадить мешок из слота (см. pickParentCell). known = у мешка есть оценка (статы или скорость роста).
+-- Возвращает ok, клетка, причина отказа.
+local function replaceParent(slot, newScore, back, known)
+  local dest, why = pickParentCell(newScore, known)
+  if not dest then return false, nil, why end
   L.go(dest.x, dest.z)
   local s = L.scan()
   if s.kind == "crop" or s.kind == "weed" or (s.kind == "stick" and st.cells[dest.key] and st.cells[dest.key].planted) then
@@ -453,7 +487,7 @@ local function replaceParent(slot, newScore, back, known)
   clearRec(dest)
   local ok = plantHere(dest, s, slot)
   if back then L.go(back.x, back.z) end
-  return ok, dest
+  return ok, dest, ok and nil or "plant"
 end
 
 -- запасные мешки цели в инвентаре -> в поле (пустые Р-клетки или вместо слабых/чужих родителей)
@@ -470,17 +504,25 @@ local function plantSpares()
   end
   if #list == 0 then return end
   table.sort(list, function(a, b) return a.sc > b.sc end)
-  local planted, left = 0, 0
+  local planted, left, failWhy = 0, 0, nil
   for i, e in ipairs(list) do
     if L.energyFrac() < cfg.chargeBelow * 0.7 then chargeIfNeeded(true) end
     if e.b.src == "input" and e.b.gr and e.b.id == nil then e.b.id = target() end
     local known = (e.b.gr ~= nil) or (e.b.fscore ~= nil)
-    local ok = replaceParent(e.slot, e.sc, nil, known)
-    if ok then planted = planted + 1 else left = #list - i + 1; break end
+    local ok, _, why = replaceParent(e.slot, e.sc, nil, known)
+    if ok then planted = planted + 1 else left = #list - i + 1; failWhy = why; break end
   end
   if planted > 0 then L.log("Посадил запасных мешков цели: " .. planted .. ".") end
   if left > 0 then
-    L.alert("spare", "Запасных мешков цели: " .. left .. ". Посадить некуда: все клетки родителей заняты, а эти мешки не лучше худшего родителя. Держу в запасе (до " .. cfg.reserveBags .. "), лишние уйдут в «Мусор».", 900)
+    local msg
+    if failWhy == "ancestors" then
+      msg = "Запасных мешков цели: " .. left .. ". Оставляю не меньше " .. keepAncestors() .. " родителей-предков (для открытия), остальные клетки заняты целью. Держу в запасе (до " .. cfg.reserveBags .. "), лишние уйдут в «Мусор»."
+    elseif failWhy == "plant" then
+      msg = "Запасных мешков цели: " .. left .. ". Посадка не удалась (смотри строку «Посадка ... не удалась» выше: палка/грядка/свет). Мешок остаётся в роботе."
+    else
+      msg = "Запасных мешков цели: " .. left .. ". Все клетки родителей уже заняты целью, а эти мешки не лучше худшего родителя. Держу в запасе (до " .. cfg.reserveBags .. "), лишние уйдут в «Мусор»."
+    end
+    L.alert("spare", msg, 900)
   end
   save()
 end
@@ -576,14 +618,7 @@ local function fullX(c, s)
   if phase() == "discover" then purpose = "parent"
   elseif phase() == "top" and goalOk(s) then purpose = "top"
   else
-    local worst
-    for _, p in ipairs(parentsList()) do
-      if inLimit(p.c) then
-        local psc = (p.r.id == t) and score(p.r) or -10000
-        if not worst or psc < worst then worst = psc end
-      end
-    end
-    if emptyParentCells() > 0 or (worst and sc > worst) then purpose = "parent" end
+    if pickParentCell(sc, true) then purpose = "parent" end
   end
   if not purpose then return discard() end
   r.child = r.child or { at = L.now(), purpose = purpose }
@@ -671,7 +706,10 @@ local function fbP(c, s)
   if not pre and not probeDue(r, cfg.fb.probeAfter * 60) then return end
   local diff = pre or L.harvest()
   local id, amb, n, raw = classify(diff)
-  if not id and amb then id = raw end
+  if not id and amb then
+    -- двусмысленный дроп (тростник у резинового и т.п.): если родитель посажен как цель — верим посадке, а не дропу
+    if r.assumed and amb == r.assumed then id = r.assumed else id = raw end
+  end
   if id then
     if allowedParent(id) then
       r.id = id; r.firstDrop = L.now(); r.speed = L.now() - r.planted; r.drops = n
@@ -733,17 +771,7 @@ local function fbX(c, s)
   if id == t then
     local speed = math.max(60, L.now() - r.placed - cfg.fb.crossWait * 60)
     local fsc = fbScore(speed, n)
-    local worst, freeP = nil, 0
-    for _, pc in ipairs(F.porder) do
-      if inLimit(pc) then
-        local pr = st.cells[pc.key]
-        if pr and (pr.id or pr.planted) then
-          local psc = (pr.id and pr.id ~= t) and -10000 or (pr.fscore or -5000)
-          if not worst or psc < worst then worst = psc end
-        else freeP = freeP + 1 end
-      end
-    end
-    local keep = freeP > 0 or (worst and fsc > worst) or phase() == "discover"
+    local keep = (pickParentCell(fsc, true) ~= nil) or phase() == "discover"
     local sp = D.species[t] or {}
     r.child = { fscore = fsc, keep = keep, waitUntil = L.now() + speed * (sp.regrow or 0.9) * 1.1 + 30 }
     L.log(string.format("Кросс %s: %s (по урожаю), рост ≈%.1f мин, дроп %d -> %s", c.key, D.ru(t), speed / 60, n,

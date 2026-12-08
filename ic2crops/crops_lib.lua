@@ -11,7 +11,7 @@ L.DIR = "/home/crops"
 L.STATE = L.DIR .. "/crops_state.dat"
 L.LOG = L.DIR .. "/crops.log"
 L.POS = L.DIR .. "/crops_pos.dat"
-L.VERSION = "2.0"
+L.VERSION = "2.0.1"
 
 local function loadMod(name)
   local fn, err = loadfile(L.DIR .. "/" .. name .. ".lua")
