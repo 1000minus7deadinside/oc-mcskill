@@ -1,9 +1,13 @@
--- crops.lua : робот для вывода и прокачки семян IC2 (OpenComputers 1.7.10, McSkill HiTech).
--- Команды: crops help
+-- crops.lua : робот для вывода и прокачки семян IC2 (OpenComputers 1.7.10, McSkill HiTech). Версия 2.0
+-- Запуск:  crops          — меню целей (или продолжение начатой цели)
+--          crops run      — то же;  crops help — все команды
+-- Робот засаживает всё поле шахматкой (Р — родители, К — двойные палки), качает статы до цели
+-- (по умолчанию Gr 23 / Ga 31 / Re 0–1), потом снимает поле, оставляет 1 лучший мешок у себя,
+-- 2 запасных кладёт в «Готовые семена» и пишет «СЕМЕЧКО ГОТОВО».
 local args = { ... }
 local fs = require("filesystem")
 local computer = require("computer")
-local sides = require("sides")
+local event = require("event")
 
 local function loadLib()
   local fn, err = loadfile("/home/crops/crops_lib.lua")
@@ -13,7 +17,9 @@ local function loadLib()
 end
 local L = loadLib()
 local D = L.D
+local VERSION = L.VERSION or "2.0"
 
+---------------------------------------------------------------- настройки
 local cfg
 local function loadCfg()
   local ok, c = pcall(L.loadMod, "crops_cfg")
@@ -24,20 +30,31 @@ local function loadCfg()
   c.fb = c.fb or {}
   local fbdef = { probeAfter = 4, xTimeout = 90, pTimeout = 150, crossWait = 2, semi = false, hours = 12 }
   for k, v in pairs(fbdef) do if c.fb[k] == nil then c.fb[k] = v end end
-  local def = { fieldSize = 9, goalGrowth = 23, goalGain = 31, maxResistance = 1, finalGrowth31 = false, goalParents = 4,
-    maxParents = 12, spreadCount = 16, produce = "output", chargeBelow = 0.3, lapPause = 15, sticksMin = 24, useWeedEx = true,
-    weedExEvery = 8, fertilizeBelow = 40, hydrateBelow = 60, matureTimeout = 45, allowGregTech = false, mode = "auto", targets = { "stickreed" } }
+  -- старый crops_cfg.lua (версии 1.x): там maxParents = 12 и список targets. Теперь цель — из меню, поле — целиком.
+  if c.cfgVersion == nil then
+    c.oldCfg = true
+    if c.maxParents == 12 then c.maxParents = 0 end
+  end
+  local def = { fieldSize = 9, goalGrowth = 23, goalGain = 31, maxResistance = 1, goalParents = 2,
+    maxParents = 0, spareTop = 2, extraTop = "trash", topWait = 180, reserveBags = 4,
+    produce = "output", chargeBelow = 0.3, lapPause = 15, sticksMin = 48, useWeedEx = true,
+    weedExEvery = 60, fertilizeBelow = 40, hydrateBelow = 60, matureTimeout = 45, allowGregTech = false,
+    mode = "auto", blockWait = 120, resumeWait = 15, chestWait = 30 }
   for k, v in pairs(def) do if c[k] == nil then c[k] = v end end
   if c.goalGrowth > 23 then
-    print("ВНИМАНИЕ: goalGrowth > 23 — такие растения ведут себя как сорняки. Ставлю 23, для 31 используй finalGrowth31 = true.")
+    print("ВНИМАНИЕ: goalGrowth > 23 — такие растения ведут себя как сорняки. Ставлю 23.")
     c.goalGrowth = 23
   end
+  c.spareTop = math.max(0, math.floor(tonumber(c.spareTop) or 2))
+  c.goalParents = math.max(1, math.floor(tonumber(c.goalParents) or 2))
+  L.blockWait = tonumber(c.blockWait) or 120
   return c
 end
 
 local st, F
 local function save()
   st.pos = { L.pos.x, L.pos.z, L.pos.f }
+  st.version = VERSION
   L.saveState(st)
 end
 
@@ -54,49 +71,44 @@ local function modeRu(m)
   return ({ full = "ПОЛНЫЙ (читаю вид и статы)", fallback = "РЕЗЕРВНЫЙ (статы не видны, отбор по скорости роста)",
     semi = "ПОЛУАВТОМАТ (статы вводит игрок по Анализатору агрокультур)" })[m] or tostring(m)
 end
+local function shortName(id)
+  local ru = D.ru(id)
+  return ru:match("^(.-) %(") or ru
+end
 
 ---------------------------------------------------------------- цель и этапы
 local function target() return st.job and st.job.target end
+local function phase() return st.job and st.job.phase end
+local function phaseRu(p)
+  return ({ discover = "открытие вида", stat = "прокачка статов", top = "сбор топ-семян",
+    finish = "сбор поля", done = "готово" })[p] or tostring(p)
+end
 local function speciesOk(id)
   if D.species[id] then return true end
   if D.gregtech[id] then return cfg.allowGregTech or (st.seenNames and st.seenNames[id]) end
   return false
 end
-local function startJob()
-  st.jobIndex = st.jobIndex or 1
-  while st.jobIndex <= #cfg.targets do
-    local t = D.id(cfg.targets[st.jobIndex])
-    if t and speciesOk(t) then
-      if not st.job or st.job.target ~= t then
-        st.job = { target = t, phase = "discover", started = L.now(), spreadDone = 0, discovered = 0 }
-        st.cells = {}
-        L.log("ЦЕЛЬ: " .. D.ru(t) .. ". " .. ((D.species[t] or {}).needs or ""))
-        local sp = D.species[t]
-        if sp and sp.parents and #sp.parents > 0 then
-          local names = {}
-          for _, p in ipairs(sp.parents) do names[#names + 1] = D.ru(p) end
-          L.log("  родители для открытия: " .. table.concat(names, ", ") .. " (" .. sp.chance .. ")")
-        end
-      end
-      return true
-    end
-    L.log("Пропускаю цель '" .. tostring(cfg.targets[st.jobIndex]) .. "': неизвестна или нет GregTech (allowGregTech).")
-    st.jobIndex = st.jobIndex + 1
+local function startJob(t)
+  st.job = { target = t, phase = "discover", started = L.now(), discovered = 0 }
+  st.final = nil
+  st.warnMat = nil
+  L.log("ЦЕЛЬ: " .. D.ru(t) .. ". " .. ((D.species[t] or {}).needs or ""))
+  local sp = D.species[t]
+  if sp and sp.parents and #sp.parents > 0 then
+    local names = {}
+    for _, p in ipairs(sp.parents) do names[#names + 1] = D.ru(p) end
+    L.log("  родители для открытия: " .. table.concat(names, ", ") .. " (" .. sp.chance .. ")")
   end
-  st.job = nil
-  return false
+  L.log("  положи в «Семена от игрока»: " .. D.startText(t))
+  if sp and sp.ore then L.log("  !! ПОД ГРЯДКОЙ нужна: " .. sp.ore .. " — иначе растение не дозреет.") end
 end
-local function grCap()
-  local j = st.job
-  if j and (j.phase == "final" or j.finalDone) then return 31 end
-  return cfg.goalGrowth
-end
+local function grCap() return cfg.goalGrowth end
 local countTarget
 local function allowedParent(id)
   local t = target()
   if id == t then return true end
   -- родители-предки нужны при открытии и пока родителей цели меньше 4 (иначе скрещиваться нечему)
-  if st.job.phase ~= "discover" and countTarget() >= math.max(4, cfg.goalParents) then return false end
+  if phase() ~= "discover" and countTarget() >= math.max(4, cfg.goalParents) then return false end
   local sp = D.species[t]
   if sp then for _, p in ipairs(sp.parents or {}) do if p == id then return true end end end
   return false
@@ -107,8 +119,10 @@ local function score(r)
   return r.ga + math.min(r.gr, grCap()) - 4 * math.max(0, r.re - cfg.maxResistance) - r.re * 0.1
 end
 local function goalOk(r)
-  return r and r.id == target() and r.gr and r.gr >= grCap() and r.ga >= cfg.goalGain and r.re <= cfg.maxResistance
+  return r and r.id == target() and r.gr and r.gr >= grCap() and r.gr <= grCap()
+    and r.ga >= cfg.goalGain and r.re <= cfg.maxResistance
 end
+local function inLimit(c) return c.rank <= F.maxP end
 
 ---------------------------------------------------------------- записи клеток
 local function rec(c)
@@ -138,23 +152,33 @@ local function plantedNeighbors(c)
   end
   return n
 end
+local function emptyParentCells()
+  local n = 0
+  for _, c in ipairs(F.porder) do
+    local r = st.cells[c.key]
+    if inLimit(c) and not (r and (r.id or r.planted)) then n = n + 1 end
+  end
+  return n
+end
 
 ---------------------------------------------------------------- мешки с известными статами (журнал слотов)
-st = nil
 local function bags()
   st.bags = st.bags or {}
-  -- проверить, что в слотах всё ещё мешки
   for slot, _ in pairs(st.bags) do
     local s = L.stack(slot)
     if not s or L.kindOf(s) ~= "bag" then st.bags[slot] = nil end
   end
   return st.bags
 end
+local function bagScore(b) return (b.gr and score(b)) or b.fscore or -999 end
+local function isSpare(b)  -- мешок можно сажать родителем
+  return not b.out and not b.junk and not b.top and not b.keep and not b.toScan
+end
 local function bestBag(filter)
   local best, bslot
   for slot, b in pairs(bags()) do
-    if not b.out and (not filter or filter(b)) then
-      local sc = b.gr and score(b) or (b.fscore or -999)
+    if isSpare(b) and (not filter or filter(b)) then
+      local sc = bagScore(b)
       if not best or sc > best then best, bslot = sc, slot end
     end
   end
@@ -173,6 +197,11 @@ local function newBagsFrom(diff, info)
   end
   return t
 end
+local function topCount()
+  local n = 0
+  for _, b in pairs(bags()) do if b.top then n = n + 1 end end
+  return n
+end
 
 ---------------------------------------------------------------- обслуживание: заряд, палки, выгрузка
 local function isPlantable(slot)
@@ -187,120 +216,121 @@ local function chargeIfNeeded(force)
   L.log(string.format("Заряд %d%% — еду на зарядку.", math.floor(L.energyFrac() * 100)))
   L.goP(cfg.pos.home)
   local t0 = L.now()
-  while L.energyFrac() < 0.95 and L.now() - t0 < 900 do
+  while L.energyFrac() < 0.95 and L.now() - t0 < 900 and not L.stopRequested do
     L.sleep(3)
   end
-  if L.energyFrac() < 0.5 then L.log("Зарядка идёт медленно: проверь, что под домом Зарядное устройство и на него подан редстоун-сигнал/энергия.") end
+  if L.energyFrac() < 0.5 then L.alert("charge", "Зарядка идёт медленно: проверь, что под домом Зарядное устройство и на него подан редстоун-сигнал/энергия.", 600) end
 end
 local function restock(force)
   local need = L.count("stick") < cfg.sticksMin
   if not need and ((L.count("weedex") == 0 and cfg.useWeedEx) or L.count("fert") == 0) then
-    -- не ездить каждый обход, если в сундуке этого нет
     need = not st.lastRestock or L.now() - st.lastRestock > 600
   end
   if not force and not need then return end
   st.lastRestock = L.now()
   L.goP(cfg.pos.supply)
-  if not L.chestSize() then L.log("Нет сундука «Снабжение» в " .. table.concat(cfg.pos.supply, ",")); return end
-  -- палки: до 2 стаков; Weed-EX, удобрение, ячейки, тяпка — по одному стаку, если нет
+  if not L.chestSize() then L.alert("nosupply", "Нет сундука «Снабжение» в " .. table.concat(cfg.pos.supply, ","), 600); return end
   local sticks = L.count("stick")
-  local want = { stick = (sticks < 64) and 2 or ((sticks < 128) and 1 or 0), weedex = (L.count("weedex") == 0) and 1 or 0, fert = (L.count("fert") < 8) and 1 or 0,
+  local want = { stick = (sticks < 64) and 3 or ((sticks < 128) and 2 or ((sticks < 192) and 1 or 0)),
+    weedex = (L.count("weedex") == 0) and 1 or 0, fert = (L.count("fert") < 8) and 1 or 0,
     hydr = (L.count("hydr") == 0) and 1 or 0, trowel = (L.count("trowel") == 0) and 1 or 0 }
   local got = {}
   L.takeFrom(function(s)
     local k = L.kindOf(s)
     if want[k] and (got[k] or 0) < want[k] then got[k] = (got[k] or 0) + 1; return true end
     return false
-  end, 6)
-
+  end, 8)
 end
-local function dump(force)
-  bags()
-  if not force then
-    for _, b in pairs(st.bags) do if b.out then force = true end end
+
+-- положить в сундук pos то, что выбирает filter; вернуть, сколько мешков ушло
+local function dumpAt(pos, filter, onMoved)
+  L.goP(pos)
+  if not L.chestSize() then return nil end
+  local moved = 0
+  L.dumpTo(filter, function(slot, s)
+    if L.kindOf(s) == "bag" then moved = moved + 1 end
+    if onMoved then onMoved(slot, s) end
+  end)
+  return moved
+end
+local function isWeedItem(s)
+  local n = D.lower(tostring(s.name) .. " " .. tostring(s.label))
+  return (n:find("weed") or n:find("сорняк")) and not n:find("weedex") and not n:find("weed%-ex")
+end
+local function outFilter(s, slot)
+  local k = L.kindOf(s)
+  if k == "bag" then local b = st.bags[slot]; return (b and b.out) and true or false end
+  return k == "other" and not isPlantable(slot) and cfg.produce ~= "trash" and not isWeedItem(s)
+end
+local function trashFilter(s, slot)
+  local k = L.kindOf(s)
+  if k == "bag" then
+    local b = st.bags[slot]
+    return not b or b.junk == true
   end
-  if not force and L.freeSlots() > 4 then return end
-  -- готовые мешки и урожай -> «Готовые семена и урожай»
-  L.goP(cfg.pos.output)
-  if L.chestSize() then
-    local moved = 0
-    L.dumpTo(function(s, slot)
-      local k = L.kindOf(s)
-      if k == "bag" then
-        local b = st.bags[slot]
-        return (b and b.out) and true or false
-      end
-      if k == "other" and not isPlantable(slot) and cfg.produce ~= "trash" then return true end
-      return false
-    end, function(slot, s)
-      if L.kindOf(s) == "bag" then moved = moved + 1; st.bags[slot] = nil end
-    end)
-    for _, b in pairs(st.bags) do
-      if b.out and not st.warnOut then st.warnOut = true; L.log("!! Сундук «Готовые семена» полон — освободи его или поставь туда трубу/воронку в хранилище.") end
-    end
-    if moved > 0 and st.job then
-      st.job.spreadDone = (st.job.spreadDone or 0) + moved
-      L.log("В сундук «Готовые семена» положено мешков: " .. moved .. " (всего " .. st.job.spreadDone .. ")")
-    end
-  end
-  -- мешки «на анализ» (полуавтомат) -> сундук «На анализ»
-  local anyScan = false
-  for _, b in pairs(st.bags) do if b.toScan then anyScan = true end end
-  if anyScan then
-    L.goP(cfg.pos.scan)
-    if L.chestSize() then
-      L.dumpTo(function(s, slot)
-        local b = st.bags[slot]
-        return L.kindOf(s) == "bag" and b and b.toScan and true or false
-      end, function(slot) st.bags[slot] = nil end)
-      local left = 0
-      for _, b in pairs(st.bags) do if b.toScan then b.toScan = nil; b.junk = true; left = left + 1 end end
-      if left > 0 and (not st.warnScan or L.now() - st.warnScan > 1800) then
-        st.warnScan = L.now()
-        L.log("!! Сундук «На анализ» полон: " .. left .. " мешк. ушли в мусор. Разбери его (Анализатор агрокультур) и введи crops enter.")
-      end
-    end
-  end
-  -- запас: держим не больше 4 мешков с журналом (лучшие), остальные — в мусор
+  return k == "other" and not isPlantable(slot) and (cfg.produce == "trash" or isWeedItem(s))
+end
+local function anyBag(pred) for _, b in pairs(bags()) do if pred(b) then return true end end return false end
+
+-- запас: держим не больше reserveBags лучших запасных мешков, остальные помечаем как мусор
+local function trimReserve()
   local res = {}
-  for slot, b in pairs(st.bags) do
-    if not b.out and not b.junk and not b.toScan and b.src ~= "input" then
-      res[#res + 1] = { slot = slot, sc = b.gr and score(b) or (b.fscore or -999) }
-    end
+  for slot, b in pairs(bags()) do
+    if isSpare(b) and b.src ~= "input" then res[#res + 1] = { slot = slot, sc = bagScore(b) } end
   end
   table.sort(res, function(a, b) return a.sc > b.sc end)
-  for i = 5, #res do st.bags[res[i].slot].junk = true end
-  -- лишние мешки (без записи в журнале) -> «Мусор»
-  L.goP(cfg.pos.trash)
-  if L.chestSize() then
-    L.dumpTo(function(s, slot)
-      if L.kindOf(s) == "bag" then
-        local b = st.bags[slot]
-        return not (b and not b.junk)
-      end
-      return (L.kindOf(s) == "other" and not isPlantable(slot) and cfg.produce == "trash")
-    end, function(slot) st.bags[slot] = nil end)
-    if L.freeSlots() < 3 then
-      -- «Готовые» переполнен: урожай тоже в мусор
-      L.dumpTo(function(s, slot) return L.kindOf(s) == "other" and not isPlantable(slot) end)
-    end
+  for i = cfg.reserveBags + 1, #res do st.bags[res[i].slot].junk = true end
+end
+local function dumpOnce(force)
+  bags()
+  trimReserve()
+  local hasOut = anyBag(function(b) return b.out end)
+  local nJunk = 0
+  for _, b in pairs(st.bags) do if b.junk then nJunk = nJunk + 1 end end
+  if not force and not hasOut and nJunk < 6 and L.freeSlots() > 4 then return end
+  -- 1) готовые мешки и урожай -> «Готовые семена и урожай»
+  local moved = dumpAt(cfg.pos.output, outFilter, function(slot, s) if L.kindOf(s) == "bag" then st.bags[slot] = nil end end)
+  if moved == nil then L.alert("noout", "Нет сундука «Готовые семена» в " .. table.concat(cfg.pos.output, ",") .. ".", 300) end
+  if anyBag(function(b) return b.out end) then
+    L.alert("outfull", "Сундук «Готовые семена» полон — освободи его или поставь из него трубу/воронку в хранилище.", 300)
   end
-  if L.freeSlots() < 2 then
-    if not st.warnFull or L.now() - st.warnFull > 900 then
-      st.warnFull = L.now()
-      L.log("!! Инвентарь робота полон, а сундуки не принимают. Освободи «Готовые семена» и «Мусор» (лучше мусорку/ведро из мода).")
-    end
-    L.sleep(60)
+  -- 2) мешки «на анализ» (полуавтомат)
+  if anyBag(function(b) return b.toScan end) then
+    dumpAt(cfg.pos.scan, function(s, slot)
+      local b = st.bags[slot]
+      return L.kindOf(s) == "bag" and b and b.toScan and true or false
+    end, function(slot) st.bags[slot] = nil end)
+    local left = 0
+    for _, b in pairs(st.bags) do if b.toScan then b.toScan = nil; b.junk = true; left = left + 1 end end
+    if left > 0 then L.alert("scanfull", "Сундук «На анализ» полон: " .. left .. " мешк. ушли в мусор. Разбери его (Анализатор агрокультур) и введи crops enter.", 1800) end
+  end
+  -- 3) лишние мешки и мусор -> «Мусор»
+  local tm = dumpAt(cfg.pos.trash, trashFilter, function(slot) st.bags[slot] = nil end)
+  if tm == nil then L.alert("notrash", "Нет сундука «Мусор» в " .. table.concat(cfg.pos.trash, ",") .. ".", 300)
+  elseif L.freeSlots() < 3 then
+    -- «Готовые» переполнен: урожай тоже в мусор
+    L.dumpTo(function(s, slot) return L.kindOf(s) == "other" and not isPlantable(slot) end)
   end
   save()
 end
+-- выгрузка; если инвентарь почти полон и сундуки не принимают — ждём с сообщением на экране
+local function dump(force)
+  dumpOnce(force)
+  local waited = 0
+  while L.freeSlots() < 2 and not L.stopRequested do
+    L.alert("invfull", "Инвентарь робота полон, а сундуки «Готовые семена»/«Мусор» не принимают. Освободи их — жду (проверка раз в " .. cfg.chestWait .. " с).", 300)
+    L.goP(cfg.pos.home)
+    L.sleep(cfg.chestWait)
+    waited = waited + 1
+    dumpOnce(true)
+  end
+end
 
 ---------------------------------------------------------------- семена от игрока
-local function fetchInput(limit)
+local function fetchInput(limit, bagsOnly)
   L.goP(cfg.pos.input)
-  if not L.chestSize() then L.log("Нет сундука «Семена от игрока» в " .. table.concat(cfg.pos.input, ",")); return 0 end
+  if not L.chestSize() then L.alert("noinput", "Нет сундука «Семена от игрока» в " .. table.concat(cfg.pos.input, ","), 600); return 0 end
   st.plantables = st.plantables or {}
-  local mode = effMode()
   local got = L.takeFrom(function(s, cs)
     local k = L.kindOf(s)
     if k == "stick" or k == "weedex" or k == "fert" or k == "hydr" or k == "trowel" then return false end
@@ -309,9 +339,10 @@ local function fetchInput(limit)
       if lid and not allowedParent(lid) then return false end
       return true
     end
+    if bagsOnly then return false end
     -- предметы-семена (тростник, адский нарост, кофейные зёрна...): только нужные для текущей цели
-    local id = D.fromDrop(s.name, s.label)
-    return id ~= nil and allowedParent(id)
+    local id = D.fromSeed(s.name, s.label) or D.fromDrop(s.name, s.label)
+    return id ~= nil and D.species[id] and D.species[id].base and allowedParent(id) or false
   end, limit or 6)
   for _, g in ipairs(got) do
     local s = L.stack(g.slot)
@@ -327,6 +358,7 @@ local function fetchInput(limit)
     end
   end
   if #got > 0 then L.log("Взял из сундука «Семена от игрока»: " .. #got .. " стак(а/ов).") end
+  save()
   return #got
 end
 
@@ -345,10 +377,9 @@ local function materialSlot(discover)
 end
 -- посадить в P-клетку под роботом. s = результат сканирования клетки.
 local function plantHere(c, s, slot)
-  local r = rec(c)
   if s.kind == "air" then
     local ok, why = L.placeStick()
-    if not ok then L.log("Не поставить палку в " .. c.key .. ": " .. tostring(why) .. " (под клеткой должна быть ГРЯДКА)"); return false end
+    if not ok then L.alert("nostick" .. c.key, "Не поставить палку в " .. c.key .. ": " .. tostring(why) .. " (под клеткой должна быть ГРЯДКА)", 900); return false end
   end
   local b = st.bags[slot]
   L.plant(slot)
@@ -359,9 +390,10 @@ local function plantHere(c, s, slot)
     if s2.kind == "crop" then
       st.cells[c.key] = { id = s2.id, gr = s2.gr, ga = s2.ga, re = s2.re, planted = L.now(), size = s2.size }
       L.log(string.format("Посадил %s в %s: Gr%s Ga%s Re%s", D.ru(s2.id), c.key, tostring(s2.gr), tostring(s2.ga), tostring(s2.re)))
+      save()
       return true
     end
-    L.log("Посадка в " .. c.key .. " не удалась (предмет не сажается или мало света).")
+    L.log("Посадка в " .. c.key .. " не удалась (предмет не сажается, двойная палка или мало света).")
     if st.plantables then st.plantables[slot] = nil end
     return false
   end
@@ -370,51 +402,46 @@ local function plantHere(c, s, slot)
     fscore = b and b.fscore, src = b and b.src or "item" }
   if b and b.gr then st.cells[c.key].stats = true end
   L.log("Посадил (без проверки вида) в " .. c.key)
+  save()
   return true
 end
 
--- снять зрелого потомка в X-клетке: вернуть новые слоты мешков
+-- снять зрелого потомка: вернуть новые слоты мешков
 local function pickSeeds(info)
   local diff = L.swing()
-  local slots = newBagsFrom(diff, info)
-  return slots
+  return newBagsFrom(diff, info)
 end
 
--- заменить худшего родителя (или занять пустую P-клетку) мешком из слота
-local function replaceParent(slot, newScore, back)
-  local empty, worst, wsc
+-- оценка родителя цели (чужой вид = -10000: его меняем первым)
+local function parentScore(r)
+  if not r or not (r.id or r.planted) then return nil end
+  local id = r.id or r.assumed
+  if id and id ~= target() then return -10000 end
+  if r.gr then return score(r) end
+  return r.fscore or -5000
+end
+-- посадить мешок из слота: в пустую Р-клетку (ближе к центру), иначе вместо худшего родителя,
+-- если мешок лучше (чужой вид заменяется всегда). known = у мешка есть оценка (статы или скорость роста).
+local function replaceParent(slot, newScore, back, known)
+  local dest, destSc
   for _, c in ipairs(F.porder) do
-    if c.rank <= cfg.maxParents then
+    if inLimit(c) then
       local r = st.cells[c.key]
-      if not r or (not r.id and not r.planted) then
-        if not empty then empty = c end
-      else
-        local sc
-        if r.id and r.id ~= target() then sc = -10000
-        elseif r.gr then sc = score(r)
-        else sc = r.fscore or -5000 end
-        if not wsc or sc < wsc then worst, wsc = c, sc end
-      end
+      if not r or not (r.id or r.planted) then dest = c; break end
     end
-  end
-  -- цель сажаем как можно ближе к центру: самая центральная клетка, где пусто или не цель
-  local dest
-  for _, c in ipairs(F.porder) do
-    if c.rank <= cfg.maxParents then
-      local r = st.cells[c.key]
-      local id = r and (r.id or r.assumed)
-      if not r or (not r.id and not r.planted) or (id and id ~= target()) or (r.planted and not id and effMode() ~= "full") then
-        dest = c; break
-      end
-    end
-  end
-  if dest and dest ~= empty then
-    local r = st.cells[dest.key]
-    if r and r.id == nil and r.planted and effMode() ~= "full" and r.fscore and wsc and r.fscore > wsc then dest = nil end
   end
   if not dest then
-    if not worst or (newScore and wsc and newScore <= wsc) then return false end
-    dest = worst
+    for _, c in ipairs(F.porder) do
+      if inLimit(c) then
+        local sc = parentScore(st.cells[c.key])
+        if sc and (destSc == nil or sc < destSc) then dest, destSc = c, sc end
+      end
+    end
+    if not dest then return false end
+    if destSc > -10000 then
+      -- меняем родителя цели только на мешок, который точно лучше
+      if not known or not newScore or newScore <= destSc then return false end
+    end
   end
   L.go(dest.x, dest.z)
   local s = L.scan()
@@ -429,6 +456,35 @@ local function replaceParent(slot, newScore, back)
   return ok, dest
 end
 
+-- запасные мешки цели в инвентаре -> в поле (пустые Р-клетки или вместо слабых/чужих родителей)
+local function plantSpares()
+  local p = phase()
+  if p == "finish" or p == "done" then return end
+  local list = {}
+  for slot, b in pairs(bags()) do
+    if isSpare(b) and (b.id == target() or (b.id == nil and b.src == "input")) then
+      if effMode() ~= "semi" or b.gr or b.src ~= "input" then
+        list[#list + 1] = { slot = slot, b = b, sc = bagScore(b) }
+      end
+    end
+  end
+  if #list == 0 then return end
+  table.sort(list, function(a, b) return a.sc > b.sc end)
+  local planted, left = 0, 0
+  for i, e in ipairs(list) do
+    if L.energyFrac() < cfg.chargeBelow * 0.7 then chargeIfNeeded(true) end
+    if e.b.src == "input" and e.b.gr and e.b.id == nil then e.b.id = target() end
+    local known = (e.b.gr ~= nil) or (e.b.fscore ~= nil)
+    local ok = replaceParent(e.slot, e.sc, nil, known)
+    if ok then planted = planted + 1 else left = #list - i + 1; break end
+  end
+  if planted > 0 then L.log("Посадил запасных мешков цели: " .. planted .. ".") end
+  if left > 0 then
+    L.alert("spare", "Запасных мешков цели: " .. left .. ". Посадить некуда: все клетки родителей заняты, а эти мешки не лучше худшего родителя. Держу в запасе (до " .. cfg.reserveBags .. "), лишние уйдут в «Мусор».", 900)
+  end
+  save()
+end
+
 ---------------------------------------------------------------- ПОЛНЫЙ режим: обработка клетки
 local function care(s)
   if s.kind ~= "crop" then return end
@@ -436,7 +492,6 @@ local function care(s)
   if s.hydr and s.hydr < cfg.hydrateBelow then L.applyItem("hydr") end
 end
 -- Weed-EX только на ПУСТЫЕ палки: на растении-«сорняке» (Growth ≥ 24) он может срезать статы.
--- s.weedex (полный режим) — запас Weed-EX в палке (0..150, +50 за применение, тает ~1 за 10 тиков кропа).
 local function weedex(c, r, s)
   if not cfg.useWeedEx then return end
   if s and s.weedex ~= nil then
@@ -444,8 +499,7 @@ local function weedex(c, r, s)
   elseif r.lastEx and L.now() - r.lastEx < cfg.weedExEvery * 60 then return end
   if L.applyItem("weedex") then r.lastEx = L.now() end
 end
-
--- новая двойная палка в X-клетке (после срезания старая палка ломается и Weed-EX пропадает)
+-- новая двойная палка в X-клетке
 local function newDouble(c)
   local r = rec(c)
   local ok = L.placeDouble(true)
@@ -459,16 +513,16 @@ local function fullP(c, s)
   if s.kind == "weed" then
     L.log("Сорняк на месте родителя " .. c.key .. " — убираю.")
     st.stat.weeds = (st.stat.weeds or 0) + 1
-    L.removeWeed(false); clearRec(c); return
+    L.removeWeed(false); clearRec(c); save(); return
   end
   if s.kind == "crop" then
     st.seenNames = st.seenNames or {}
     st.seenNames[s.id] = true
-    if not allowedParent(s.id) or c.rank > cfg.maxParents then
+    if not allowedParent(s.id) or not inLimit(c) then
       L.log("Убираю " .. D.ru(s.id) .. " из " .. c.key .. " (не нужен для текущей цели).")
       local diff = L.swing()
       newBagsFrom(diff, { junk = true })
-      clearRec(c); return
+      clearRec(c); save(); return
     end
     r.id, r.gr, r.ga, r.re, r.size = s.id, s.gr, s.ga, s.re, s.size
     r.planted = r.planted or L.now()
@@ -476,9 +530,9 @@ local function fullP(c, s)
     return
   end
   -- пусто (воздух или пустая палка)
-  r.id = nil
-  if c.rank > cfg.maxParents then return end
-  local slot = materialSlot(st.job.phase == "discover")
+  r.id = nil; r.planted = nil
+  if not inLimit(c) then return end
+  local slot = materialSlot(phase() == "discover")
   if slot then plantHere(c, s, slot) end
 end
 
@@ -504,7 +558,7 @@ local function fullX(c, s)
   local t = target()
   st.seenNames = st.seenNames or {}
   st.seenNames[s.id] = true
-  local function discard(why)
+  local function discard()
     st.stat.removed = (st.stat.removed or 0) + 1
     local diff = L.swing()
     newBagsFrom(diff, { junk = true })
@@ -512,34 +566,26 @@ local function fullX(c, s)
     if nb >= 2 then newDouble(c) else r.double = nil end
   end
   if s.id ~= t then
-    if s.id ~= "weed" and not r.reported then
-      L.log("Кросс в " .. c.key .. " дал " .. D.ru(s.id) .. " — не цель, убираю.")
-    end
-    return discard("вид")
+    if s.id ~= "weed" then L.log("Кросс в " .. c.key .. " дал " .. D.ru(s.id) .. " — не цель, убираю.") end
+    return discard()
   end
-  if s.gr == nil then return discard("нет статов") end
-  if s.gr > grCap() then return discard("Growth выше " .. grCap()) end
+  if s.gr == nil then return discard() end
+  if s.gr > grCap() then return discard() end
   local sc = score(s)
   local purpose
-  if st.job.phase == "discover" then purpose = "parent"
-  elseif st.job.phase == "spread" and goalOk(s) then purpose = "out"
+  if phase() == "discover" then purpose = "parent"
+  elseif phase() == "top" and goalOk(s) then purpose = "top"
   else
-    -- лучше худшего родителя или есть место?
-    local tp, worst = 0, nil
+    local worst
     for _, p in ipairs(parentsList()) do
-      if p.c.rank <= cfg.maxParents then
-        tp = tp + 1
+      if inLimit(p.c) then
         local psc = (p.r.id == t) and score(p.r) or -10000
         if not worst or psc < worst then worst = psc end
       end
     end
-    local freeP = 0
-    for _, pc in ipairs(F.porder) do
-      if pc.rank <= cfg.maxParents and not (st.cells[pc.key] and st.cells[pc.key].id) then freeP = freeP + 1 end
-    end
-    if freeP > 0 or (worst and sc > worst) then purpose = "parent" end
+    if emptyParentCells() > 0 or (worst and sc > worst) then purpose = "parent" end
   end
-  if not purpose then return discard("не лучше родителей") end
+  if not purpose then return discard() end
   r.child = r.child or { at = L.now(), purpose = purpose }
   r.child.purpose = purpose
   local mature = s.size and s.maxSize and s.size >= s.maxSize
@@ -548,23 +594,19 @@ local function fullX(c, s)
     return -- ждём дозревания
   end
   if not mature then L.log("Потомок в " .. c.key .. " не дозрел за " .. cfg.matureTimeout .. " мин — срезаю как есть" ..
-    ((D.species[t] and D.species[t].block) and (" (нет блока под грядкой? нужно: " .. D.species[t].block .. ")") or "")) end
-  local slots = pickSeeds({ id = t, gr = s.gr, ga = s.ga, re = s.re })
+    ((D.species[t] and D.species[t].ore) and (" (нет блока под грядкой? нужно: " .. D.species[t].ore .. ")") or "")) end
+  local info = { id = t, gr = s.gr, ga = s.ga, re = s.re }
+  if purpose == "top" then info.top = true end
+  local slots = pickSeeds(info)
   newDouble(c)
   st.stat.kept = (st.stat.kept or 0) + 1
-  if #slots == 0 then L.log("Потомок " .. c.key .. " не дал семян (не повезло)."); return end
+  if #slots == 0 then L.log("Потомок " .. c.key .. " не дал семян (не повезло)."); save(); return end
   L.log(string.format("Потомок %s Gr%d Ga%d Re%d -> %d мешк. (%s)", D.ru(t), s.gr, s.ga, s.re, #slots,
-    purpose == "out" and "в готовые" or "в родители"))
-  if st.job.phase == "discover" then st.job.discovered = (st.job.discovered or 0) + #slots end
-  local first = slots[1]
-  if purpose == "parent" then
-    replaceParent(first, sc, c)
-    table.remove(slots, 1)
-  end
-  for _, sl in ipairs(slots) do
-    local b = st.bags[sl]
-    if b and (purpose == "out" or (st.job.phase == "spread" and goalOk(b))) then b.out = true end
-  end
+    purpose == "top" and "ТОП, оставляю себе" or "в родители"))
+  if phase() == "discover" then st.job.discovered = (st.job.discovered or 0) + #slots end
+  if purpose == "parent" then replaceParent(slots[1], sc, c, true) end
+  -- остальные мешки этого потомка сядут в plantSpares() в начале следующего обхода
+  save()
 end
 
 ---------------------------------------------------------------- РЕЗЕРВНЫЙ режим
@@ -577,8 +619,7 @@ local function classify(diff)
       n = n + (d.add or 1)
       local id, ambiguous = D.fromDrop(d.name, d.label)
       raw = raw or id
-      -- урожай, который сам сажается (тростник, адский нарост...) и нужен цели — оставить как семена
-      if id and D.species[id] and D.species[id].base and st.job.phase == "discover" and allowedParent(id) then
+      if id and D.species[id] and D.species[id].base and phase() == "discover" and allowedParent(id) then
         st.plantables = st.plantables or {}
         local have = 0
         for sl in pairs(st.plantables) do if sl ~= d.slot and isPlantable(sl) then have = have + 1 end end
@@ -600,8 +641,6 @@ local function probeDue(r, after)
   r.lastProbe = now
   return true
 end
-
--- резервный режим: тяпкой проверить/убрать сорняк (виден только так)
 local function fbWeed(c, s)
   if s.kind ~= "stick" then return false end
   local w, diff = L.trowelCheck()
@@ -611,23 +650,17 @@ local function fbWeed(c, s)
     L.log("Сорняк в " .. c.key .. " — убран тяпкой.")
     return true
   end
-  if w == nil and not st.warnTrowel then
-    st.warnTrowel = true
-    L.log("!! Нет тяпки (Weeding Trowel) в «Снабжении»: в резервном режиме сорняки видны только тяпкой.")
-  end
+  if w == nil then L.alert("notrowel", "Нет тяпки (Weeding Trowel) в «Снабжении»: в резервном режиме сорняки видны только тяпкой.", 3600) end
   return false
 end
 
 local function fbP(c, s)
   local r = rec(c)
-  if fbWeed(c, s) then
-    clearRec(c)
-    return
-  end
+  if fbWeed(c, s) then clearRec(c); save(); return end
   if s.kind == "air" then
     st.cells[c.key] = {}
-    if c.rank > cfg.maxParents then return end
-    local slot = materialSlot(st.job.phase == "discover")
+    if not inLimit(c) then return end
+    local slot = materialSlot(phase() == "discover")
     if slot then plantHere(c, s, slot) end
     return
   end
@@ -638,7 +671,7 @@ local function fbP(c, s)
   if not pre and not probeDue(r, cfg.fb.probeAfter * 60) then return end
   local diff = pre or L.harvest()
   local id, amb, n, raw = classify(diff)
-  if not id and amb then id = raw end -- у родителя «тростник» = годится и как предок
+  if not id and amb then id = raw end
   if id then
     if allowedParent(id) then
       r.id = id; r.firstDrop = L.now(); r.speed = L.now() - r.planted; r.drops = n
@@ -648,20 +681,17 @@ local function fbP(c, s)
       L.log("Родитель " .. c.key .. " оказался " .. D.ru(id) .. " — убираю.")
       local d2 = L.swing(); newBagsFrom(d2, { junk = true }); clearRec(c)
     end
+    save()
   elseif L.now() - r.planted > cfg.fb.pTimeout * 60 then
     L.log("Родитель " .. c.key .. " без урожая " .. cfg.fb.pTimeout .. " мин (сорняк/погиб?) — сбрасываю.")
-    local d2 = L.swing(); newBagsFrom(d2, { junk = true }); clearRec(c)
+    local d2 = L.swing(); newBagsFrom(d2, { junk = true }); clearRec(c); save()
   end
 end
 
 local function fbX(c, s)
   local r = rec(c)
   local nb = plantedNeighbors(c)
-  if fbWeed(c, s) then
-    st.cells[c.key] = {}
-    newDouble(c)
-    return
-  end
+  if fbWeed(c, s) then st.cells[c.key] = {}; newDouble(c); return end
   if s.kind == "air" then
     if nb >= 2 then st.cells[c.key] = {}; newDouble(c) end
     return
@@ -669,28 +699,25 @@ local function fbX(c, s)
   if s.kind == "other" then return end
   if not r.placed then r.placed = L.now(); r.double = true end
   local t = target()
-  -- ждём, пока выбранный потомок отрастёт после пробного сбора
   if r.child and r.child.waitUntil then
     if L.now() < r.child.waitUntil then return end
     local info = { id = t, fscore = r.child.fscore, blind = true }
+    if phase() == "top" then info.top = true end
     local slots = pickSeeds(info)
     local keep = r.child.keep
     st.cells[c.key] = {}; newDouble(c)
     st.stat.kept = (st.stat.kept or 0) + 1
-    if #slots == 0 then return end
-    if st.job.phase == "discover" then st.job.discovered = (st.job.discovered or 0) + #slots end
-    if effMode() == "semi" and st.job.phase ~= "discover" then
+    if #slots == 0 then save(); return end
+    if phase() == "discover" then st.job.discovered = (st.job.discovered or 0) + #slots end
+    if info.top then
+      L.log("Потомок " .. D.ru(t) .. ": " .. #slots .. " мешк. -> кандидаты в топ (оставляю себе).")
+    elseif effMode() == "semi" and phase() ~= "discover" then
       for _, sl in ipairs(slots) do st.bags[sl].toScan = true end
       L.log("Потомок " .. D.ru(t) .. ": " .. #slots .. " мешк. -> сундук «На анализ» (просканируй Анализатором агрокультур).")
-      return
+    elseif keep then
+      replaceParent(slots[1], info.fscore, c, true)
     end
-    if keep then
-      replaceParent(slots[1], info.fscore, c)
-      table.remove(slots, 1)
-    end
-    for _, sl in ipairs(slots) do
-      if st.bags[sl] and st.job.phase == "spread" then st.bags[sl].out = true end
-    end
+    save()
     return
   end
   local pre = r.pre; r.pre = nil
@@ -706,10 +733,9 @@ local function fbX(c, s)
   if id == t then
     local speed = math.max(60, L.now() - r.placed - cfg.fb.crossWait * 60)
     local fsc = fbScore(speed, n)
-    -- сравнить с худшим родителем
     local worst, freeP = nil, 0
     for _, pc in ipairs(F.porder) do
-      if pc.rank <= cfg.maxParents then
+      if inLimit(pc) then
         local pr = st.cells[pc.key]
         if pr and (pr.id or pr.planted) then
           local psc = (pr.id and pr.id ~= t) and -10000 or (pr.fscore or -5000)
@@ -717,11 +743,12 @@ local function fbX(c, s)
         else freeP = freeP + 1 end
       end
     end
-    local keep = freeP > 0 or (worst and fsc > worst) or st.job.phase == "discover"
+    local keep = freeP > 0 or (worst and fsc > worst) or phase() == "discover"
     local sp = D.species[t] or {}
     r.child = { fscore = fsc, keep = keep, waitUntil = L.now() + speed * (sp.regrow or 0.9) * 1.1 + 30 }
     L.log(string.format("Кросс %s: %s (по урожаю), рост ≈%.1f мин, дроп %d -> %s", c.key, D.ru(t), speed / 60, n,
       keep and "оставляю в родители" or "в запас/мусор"))
+    save()
     return
   elseif id and not amb then
     L.log("Кросс " .. c.key .. " дал " .. D.ru(id) .. " — убираю.")
@@ -744,51 +771,200 @@ local function updatePhase()
   local nT = 0
   for _, p in ipairs(parentsList()) do if p.r.id == target() then nT = nT + 1 end end
   if m ~= "full" then
-    -- в резервном режиме вид родителей известен только по урожаю/посадке
     for _, c in ipairs(F.porder) do
       local r = st.cells[c.key]
       if r and not r.id and r.assumed == target() then nT = nT + 1 end
     end
   end
   if j.phase == "discover" and nT >= 2 then
-    j.phase = "stat"; L.log("ЭТАП: прокачка статов " .. D.ru(target()) .. " (родителей цели: " .. nT .. ")")
+    j.phase = "stat"; j.statStarted = L.now()
+    L.log("ЭТАП: прокачка статов " .. D.ru(target()) .. " (родителей цели: " .. nT .. ")")
   end
-  if m == "full" and (j.phase == "stat" or j.phase == "final") then
+  if j.phase == "stat" then
+    -- родители с известными статами (полный режим или полуавтомат с введёнными статами)
     local ok = 0
-    for _, p in ipairs(parentsList()) do if goalOk(p.r) then ok = ok + 1 end end
+    for _, c in ipairs(F.porder) do
+      local r = st.cells[c.key]
+      if r and r.gr and goalOk({ id = r.id or r.assumed, gr = r.gr, ga = r.ga, re = r.re }) then ok = ok + 1 end
+    end
     if ok >= cfg.goalParents then
-      if j.phase == "stat" and cfg.finalGrowth31 then
-        j.phase = "final"
-        L.log("ЭТАП: Growth 31. ВНИМАНИЕ: растения с Growth ≥ 24 ведут себя как сорняки и портят соседей. Держи Weed-EX в сундуке «Снабжение».")
+      if m == "full" then
+        j.phase = "top"; j.topStarted = L.now()
+        L.log(string.format("ЭТАП: цель статов достигнута у %d родителей. Собираю топ-семена (нужно %d).", ok, 1 + cfg.spareTop))
       else
-        if j.phase == "final" then j.finalDone = true end
-        j.phase = "spread"; L.log("ЭТАП: размножение готовых семян -> сундук «Готовые семена».")
+        j.phase = "finish"; L.log("ЭТАП: цель статов достигнута — снимаю поле.")
       end
+    elseif m ~= "full" and L.now() - (j.statStarted or j.started or 0) > cfg.fb.hours * 3600 then
+      j.phase = "top"; j.topStarted = L.now()
+      L.log("Резервный режим: " .. cfg.fb.hours .. " ч отбора прошло, собираю лучшие семена.")
     end
   end
-  if m ~= "full" and j.phase == "stat" and L.now() - (j.started or 0) > cfg.fb.hours * 3600 then
-    j.phase = "spread"; L.log("Резервный режим: " .. cfg.fb.hours .. " ч отбора прошло, перехожу к размножению.")
-  end
-  if j.phase == "spread" and (j.spreadDone or 0) >= cfg.spreadCount then
-    j.phase = "done"; L.log("ЦЕЛЬ ГОТОВА: " .. D.ru(target()) .. ", мешков в сундуке: " .. j.spreadDone)
+  if j.phase == "top" then
+    local n = topCount()
+    if n >= 1 + cfg.spareTop then
+      j.phase = "finish"; L.log("Топ-мешков: " .. n .. " — хватает. Снимаю поле.")
+    elseif L.now() - (j.topStarted or L.now()) > cfg.topWait * 60 then
+      j.phase = "finish"; L.log("Ждал топ-потомков " .. cfg.topWait .. " мин (есть " .. n .. ") — снимаю поле, лучшие мешки возьму с родителей.")
+    else
+      L.alert("topwait", string.format("Сбор топ-семян: %d из %d. Жду новых потомков с целевыми статами.", n, 1 + cfg.spareTop), 900)
+    end
   end
 end
 
+---------------------------------------------------------------- финал: снять поле, разложить мешки
+local function waitDumpAt(pos, filter, what, onMoved)
+  while not L.stopRequested do
+    local moved = dumpAt(pos, filter, onMoved)
+    local left = false
+    for s = 1, L.size() do local x = L.stack(s); if x and filter(x, s) then left = true; break end end
+    if moved ~= nil and not left then return true end
+    L.alert("wait" .. what, (moved == nil and ("Нет сундука «" .. what .. "»") or ("Сундук «" .. what .. "» полон")) ..
+      ". Освободи его — жду (проверка раз в " .. cfg.chestWait .. " с).", 300)
+    L.sleep(cfg.chestWait)
+  end
+  return false
+end
+
+local function finish()
+  local t = target()
+  L.log("ЦЕЛЬ ДОСТИГНУТА: снимаю всё поле (растения и палки)...")
+  local m = effMode()
+  for _, c in ipairs(F.route) do
+    if L.stopRequested then return false end
+    if L.energyFrac() < cfg.chargeBelow * 0.7 then chargeIfNeeded(true) end
+    if L.freeSlots() < 3 then dump(true) end
+    L.go(c.x, c.z)
+    local s = L.scan()
+    for _ = 1, 3 do
+      if s.kind ~= "crop" and s.kind ~= "weed" and s.kind ~= "stick" then break end
+      local r = st.cells[c.key]
+      local info = { junk = true }
+      if c.t == "P" and r and ((r.id or r.assumed) == t) then
+        info = { id = t, gr = r.gr, ga = r.ga, re = r.re, fscore = r.fscore }
+        if r.gr then
+          if goalOk({ id = t, gr = r.gr, ga = r.ga, re = r.re }) then info.top = true end
+        elseif m ~= "full" then info.cand = true end
+      elseif s.kind == "crop" and s.id == t and s.gr and goalOk(s) then
+        info = { id = t, gr = s.gr, ga = s.ga, re = s.re, top = true }
+      end
+      newBagsFrom(L.swing(), info)
+      st.cells[c.key] = nil
+      s = L.scan()
+    end
+    st.cells[c.key] = nil
+    save()
+  end
+  st.cells = {}
+  if not anyBag(function(b) return b.keep end) then
+    local okSel = (function()
+  -- выбор: 1 лучший у робота, spareTop — в «Готовые», остальное — по extraTop / в «Мусор»
+  local cands, quality = {}, "top"
+  for slot, b in pairs(bags()) do if b.top then cands[#cands + 1] = { slot = slot, b = b } end end
+  if #cands == 0 then
+    quality = "best"
+    for slot, b in pairs(bags()) do
+      if (b.cand or b.id == t) and not b.junk then cands[#cands + 1] = { slot = slot, b = b } end
+    end
+  end
+  if #cands == 0 then
+    L.log("!! Не выпало ни одного мешка цели. Начинаю заново: положи семена в «Семена от игрока».")
+    st.job.phase = "discover"; st.job.started = L.now(); st.job.statStarted = nil; st.job.topStarted = nil
+    save()
+    return false
+  end
+  table.sort(cands, function(a, b) return bagScore(a.b) > bagScore(b.b) end)
+  for i, e in ipairs(cands) do
+    e.b.top, e.b.cand = nil, nil
+    if i == 1 then e.b.keep = true; e.b.quality = quality
+    elseif i - 1 <= cfg.spareTop or cfg.extraTop == "output" then e.b.out = true
+    else e.b.junk = true end
+  end
+  for _, b in pairs(bags()) do
+    if not b.keep and not b.out then b.junk = true end
+  end
+  save()
+  return true
+    end)()
+    if not okSel then return false end
+  end
+  -- 1) запасные топ-мешки -> «Готовые семена» (ждём, если сундук полон)
+  local function outBag(s, slot) local b = st.bags[slot]; return L.kindOf(s) == "bag" and b and b.out and true or false end
+  if not waitDumpAt(cfg.pos.output, outBag, "Готовые семена", function(slot) st.bags[slot] = nil end) then return false end
+  -- 2) урожай -> туда же, если влезет; палки -> в «Снабжение»
+  if cfg.produce ~= "trash" then dumpAt(cfg.pos.output, function(s, slot) return outFilter(s, slot) and L.kindOf(s) ~= "bag" end) end
+  dumpAt(cfg.pos.supply, function(s) return L.kindOf(s) == "stick" end)
+  -- 3) всё остальное (лишние мешки, остаток урожая, сорняки) -> «Мусор»
+  if not waitDumpAt(cfg.pos.trash, function(s, slot)
+    local k = L.kindOf(s)
+    if k == "bag" then local b = st.bags[slot]; return not (b and b.keep) end
+    return k == "other"
+  end, "Мусор", function(slot) st.bags[slot] = nil end) then return false end
+  local keepSlot, kb
+  for slot, b in pairs(bags()) do if b.keep then keepSlot, kb = slot, b end end
+  kb = kb or {}
+  st.plantables = {}
+  st.final = { target = t, gr = kb.gr, ga = kb.ga, re = kb.re, fscore = kb.fscore, quality = kb.quality or "top", slot = keepSlot }
+  st.job.phase = "done"
+  L.goP(cfg.pos.home); L.faceHome()
+  save()
+  L.log("СЕМЕЧКО ГОТОВО: " .. D.ru(t) .. (kb.gr and string.format(" Gr%d Ga%d Re%d", kb.gr, kb.ga, kb.re) or ""))
+  return true
+end
+
 local function clearField(keepBags)
-  L.log("Очищаю поле перед следующей целью...")
+  L.log("Очищаю поле...")
   for _, c in ipairs(F.route) do
     L.go(c.x, c.z)
     local s = L.scan()
     if s.kind == "crop" or s.kind == "weed" or s.kind == "stick" then
       local r = st.cells[c.key]
       local diff = L.swing()
-      local good = keepBags and c.t == "P" and r and r.id == target()
-      newBagsFrom(diff, good and { id = r.id, gr = r.gr, ga = r.ga, re = r.re, out = true } or { junk = true })
+      local src = (s.kind == "crop" and s.id) and s or r
+      local good = keepBags and src and src.id and src.id == target()
+      newBagsFrom(diff, good and { id = src.id, gr = src.gr, ga = src.ga, re = src.re, out = true } or { junk = true })
       if L.freeSlots() < 3 then dump(true) end
     end
   end
   st.cells = {}
   dump(true)
+end
+
+---------------------------------------------------------------- сверка после запуска
+local function resync()
+  L.log("Сверяю поле с сохранённым состоянием...")
+  local nCrop, nStick, nAir = 0, 0, 0
+  for i, c in ipairs(F.route) do
+    if L.energyFrac() < cfg.chargeBelow * 0.7 then chargeIfNeeded(true) end
+    L.go(c.x, c.z)
+    local s = L.scan()
+    local r = st.cells[c.key]
+    if s.kind == "air" then
+      nAir = nAir + 1
+      st.cells[c.key] = nil
+    elseif s.kind == "crop" or s.kind == "weed" then
+      nCrop = nCrop + 1
+      if c.t == "P" and s.kind == "crop" then
+        if not r or r.id ~= s.id then st.cells[c.key] = { planted = (r and r.planted) or L.now() } end
+        local q = st.cells[c.key]
+        q.id, q.gr, q.ga, q.re, q.size = s.id, s.gr, s.ga, s.re, s.size
+      end
+    elseif s.kind == "stick" then
+      nStick = nStick + 1
+      if L.cropKeysSeen and c.t == "P" and r and r.id then st.cells[c.key] = {} end -- полный режим: палка пустая
+      if c.t == "X" and not r then st.cells[c.key] = { placed = L.now(), double = true } end
+    end
+    if i % 9 == 0 then save() end
+  end
+  if L.cropKeysSeen and (st.modeOverride or cfg.mode) == "auto" then st.detected = "full" end
+  -- мешки в инвентаре без записи (после сбоя) — считаем семенами от игрока, а не мусором
+  local adopted = 0
+  for slot in pairs(L.bagSlots()) do
+    if not st.bags[slot] then st.bags[slot] = { src = "input" }; adopted = adopted + 1 end
+  end
+  L.goP(cfg.pos.home); L.faceHome()
+  save()
+  L.log(string.format("Сверка: растений %d, пустых палок %d, пусто %d%s.", nCrop, nStick, nAir,
+    adopted > 0 and (", мешков без записи: " .. adopted) or ""))
 end
 
 ---------------------------------------------------------------- обход
@@ -798,44 +974,27 @@ local function lap()
   chargeIfNeeded()
   restock()
   dump()
-  if L.count("stick") == 0 then
-    if not st.warnSticks or L.now() - st.warnSticks > 900 then st.warnSticks = L.now(); L.log("!! Нет палок для культур: жду. Положи палки (IC2 Crop) в сундук «Снабжение» — на каждое скрещивание уходит 1 палка.") end
-    L.goP(cfg.pos.home)
-    L.sleep(60)
+  if L.count("stick") < 4 then
+    -- без палок обход всё равно нужен: срезанные потомки возвращают палки, родители растут дальше
+    L.alert("sticks", "Нет палок для культур! Положи палки (IC2 Crop) в сундук «Снабжение». Пока работаю без новых двойных палок.", 900)
     st.lastRestock = nil
-    return
   end
-  if st.job.phase == "discover" or m == "semi" then
-    local haveMat = materialSlot(st.job.phase == "discover")
-    local emptyP = 0
-    for _, c in ipairs(F.porder) do
-      local r = st.cells[c.key]
-      if c.rank <= cfg.maxParents and not (r and (r.id or r.planted)) then emptyP = emptyP + 1 end
-    end
-    if (emptyP > 0 and not haveMat) or m == "semi" then fetchInput(math.min(8, math.max(1, emptyP))) end
-    if st.job.phase == "discover" and emptyP > 0 and not materialSlot(true) and countTarget() == 0 then
-      local planted = 0
-      for _, c in ipairs(F.porder) do local r = st.cells[c.key]; if r and (r.id or r.planted) then planted = planted + 1 end end
-      if planted < 2 and (not st.warnMat or L.now() - st.warnMat > 1800) then
-        st.warnMat = L.now()
-        local sp = D.species[target()] or {}
-        local names = {}
-        for _, p in ipairs(sp.parents or {}) do names[#names + 1] = D.ru(p) end
-        L.log("!! Нечего сажать для открытия " .. D.ru(target()) .. ": положи в сундук «Семена от игрока» семена: " ..
-          (#names > 0 and table.concat(names, ", ") or D.ru(target())) .. " (или мешки семян цели).")
-      end
+  local emptyP = emptyParentCells()
+  if emptyP > 0 and not materialSlot(phase() == "discover") and (phase() == "discover" or phase() == "stat") then
+    fetchInput(math.min(8, math.max(1, emptyP)), phase() ~= "discover")
+  elseif m == "semi" then
+    fetchInput(8, true)
+  end
+  if phase() == "discover" and emptyP > 0 and not materialSlot(true) and countTarget() == 0 then
+    local planted = 0
+    for _, c in ipairs(F.porder) do local r = st.cells[c.key]; if r and (r.id or r.planted) then planted = planted + 1 end end
+    if planted < 2 then
+      L.alert("nomat", "Нечего сажать для открытия " .. D.ru(target()) .. ": положи в сундук «Семена от игрока»: " .. D.startText(target()) .. ".", 1800)
     end
   end
-  if m == "semi" then
-    for slot, b in pairs(bags()) do
-      if b.src == "input" and b.gr and (b.id == nil or b.id == target()) then
-        b.id = target()
-        local ok = replaceParent(slot, score(b))
-        if not ok then b.junk = true end
-      end
-    end
-  end
+  plantSpares()
   for i, c in ipairs(F.route) do
+    if L.stopRequested then break end
     if L.energyFrac() < cfg.chargeBelow * 0.7 then chargeIfNeeded(true) end
     if L.freeSlots() < 2 then dump(true) end
     L.go(c.x, c.z)
@@ -858,22 +1017,17 @@ local function lap()
 end
 
 ---------------------------------------------------------------- определение режима
-local function detect(verbose)
-  local function say(x) L.log(x) end
+local function detect()
   L.cropKeysSeen = false
   local s = L.scan()
   if L.cropKeysSeen then return "full", "клетка под роботом" end
-  -- пройти поле до первого растения
-  local sawCrop = false
   for _, c in ipairs(F.route) do
     L.go(c.x, c.z)
     s = L.scan()
     if L.cropKeysSeen then return "full", "клетка " .. c.key end
-    if s.kind == "stick" then sawCrop = true end
   end
-  -- тестовая посадка в первую клетку родителя
   local c = F.porder[1]
-  say("Растений с данными не нашёл. Пробная посадка в " .. c.key .. "...")
+  L.log("Растений с данными не нашёл. Пробная посадка в " .. c.key .. "...")
   local slot = nil
   for sl = 1, L.size() do
     local stc = L.stack(sl)
@@ -904,41 +1058,128 @@ local function detect(verbose)
   return nil, "не удалось проверить (блок: " .. tostring(s.block or s.kind) .. ")"
 end
 
----------------------------------------------------------------- команды
+---------------------------------------------------------------- экран: меню и «СЕМЕЧКО ГОТОВО»
 local function header()
-  print("=== IC2-кропы: робот OpenComputers ===")
+  print("=== IC2-кропы: робот OpenComputers, v" .. VERSION .. " ===")
 end
+local function showReady()
+  L.bigText({ "СЕМЕЧКО", "ГОТОВО" })
+  local f = st.final or {}
+  local line = shortName(f.target or "?")
+  if f.gr then line = line .. string.format("  Gr %d  Ga %d  Re %d", f.gr, f.ga, f.re) end
+  print(line)
+  if f.gr == nil then print("(статы робот не видит — резервный режим; проверь мешок Анализатором агрокультур)")
+  elseif f.quality == "best" then print("(цель статов не достигнута: это лучший мешок, что выпал)") end
+  print("Лучший мешок — в инвентаре робота. Запасные — в сундуке «Готовые семена».")
+  print("Новая цель: crops menu")
+end
+local function targetLine(i, id)
+  local sp = D.species[id]
+  local marks = ""
+  if sp.ore then marks = marks .. " [руда]" end
+  if sp.extra then marks = marks .. " *" end
+  return string.format("%2d. %s%s", i, shortName(id), marks)
+end
+local function readLine()
+  local ok, line = pcall(io.read)
+  if not ok then return nil end
+  return line
+end
+-- меню: вернуть true, если цель выбрана и сохранена
+local function chooseTarget()
+  local list = D.order
+  local per = 12
+  local page = 1
+  local pages = math.ceil(#list / per)
+  while true do
+    print("")
+    print(string.format("Что выводим? (стр. %d/%d)  [руда] — нужна руда под грядкой, * — не во всех сборках", page, pages))
+    for i = (page - 1) * per + 1, math.min(#list, page * per) do print(targetLine(i, list[i])) end
+    io.write("Номер и Enter (Enter — дальше, 0 — выход): ")
+    local line = readLine()
+    if line == nil then return false end
+    line = line:gsub("%s", "")
+    if line == "0" then return false end
+    local n = tonumber(line)
+    if not n then
+      page = page % pages + 1
+    elseif list[n] then
+      local id = list[n]
+      local sp = D.species[id]
+      print("")
+      print(D.ru(id) .. "  (tier " .. sp.tier .. ")")
+      if sp.needs ~= "" then print("Условия: " .. sp.needs) end
+      if #sp.parents > 0 then
+        local names = {}
+        for _, p in ipairs(sp.parents) do names[#names + 1] = shortName(p) end
+        print("Выводится из: " .. table.concat(names, ", ") .. " (" .. sp.chance .. ")")
+      end
+      print("Положи в «Семена от игрока»: " .. D.startText(id))
+      if sp.ore then print("!! ПОД ГРЯДКОЙ (1–3 блока ниже каждой клетки): " .. sp.ore) end
+      if sp.extra then print("* Этой культуры может не быть на сервере — проверь в NEI.") end
+      print(string.format("Цель: Gr %d, Ga %d, Re 0–%d.", cfg.goalGrowth, cfg.goalGain, cfg.maxResistance))
+      io.write("Начать? (y/n): ")
+      local a = (readLine() or ""):lower()
+      if a == "y" or a == "д" or a == "да" or a == "" then
+        startJob(id)
+        save()
+        return true
+      end
+    else
+      print("Нет такого номера.")
+    end
+  end
+end
+-- ждать клавишу до sec секунд: вернуть символ (нижний регистр) или nil
+local function waitKey(sec)
+  local deadline = computer.uptime() + sec
+  while computer.uptime() < deadline do
+    local ev, _, ch = event.pull(math.max(0.05, deadline - computer.uptime()), "key_down")
+    if ev == "key_down" then
+      if ch == 13 then return "enter" end
+      if ch and ch > 0 then return string.char(ch):lower() end
+    end
+  end
+  return nil
+end
+
+---------------------------------------------------------------- команды
 local function init(needRobot)
   cfg = loadCfg()
   st = L.loadState()
   st.stat = st.stat or {}
   st.cells = st.cells or {}
   st.bags = st.bags or {}
+  -- состояние версии 1.x
+  if st.job and (st.job.phase == "spread" or st.job.phase == "final") then st.job.phase = "top"; st.job.topStarted = L.now() end
+  if st.job and st.job.phase == "done" and not st.final then st.job = nil end
+  st.jobIndex = nil
   F = L.buildField(cfg)
   if needRobot then
     local ok, why = L.need()
     if not ok then print(why); return false end
-    if st.pos then L.pos.x, L.pos.z, L.pos.f = st.pos[1] or 0, st.pos[2] or 0, st.pos[3] or 0 end
+    if not L.loadPos() and st.pos then L.pos.x, L.pos.z, L.pos.f = st.pos[1] or 0, st.pos[2] or 0, st.pos[3] or 0 end
   end
   return true
 end
 
-local cmd = (args[1] or "help"):lower()
+local cmd = (args[1] or "run"):lower()
+local AUTO = (args[2] == "auto")
 local CMDS = {}
 
 CMDS.help = function()
   header()
-  print("crops run            — запуск (Q — остановить после обхода)")
+  print("crops / crops run    — меню целей или продолжение (Q — остановить после обхода)")
+  print("crops menu           — выбрать новую цель")
   print("crops test [nomove]  — проверка робота, сундуков, поля и РЕЖИМА (= ic2crops_test)")
   print("crops status         — режим, цель, этап, родители")
   print("crops scan           — пройти поле и показать карту")
-  print("crops targets        — список целей и пути выведения")
+  print("crops targets        — все цели и что класть в сундук")
   print("crops path <вид>     — родители и требования вида")
-  print("crops goal <вид>     — сделать вид текущей целью")
-  print("crops next           — пропустить текущую цель")
+  print("crops goal <вид>     — сделать вид целью без меню")
   print("crops mode auto|full|fallback|semi — режим вручную")
-  print("crops enter          — полуавтомат: ввести статы мешков из сундука «Семена от игрока»")
-  print("crops home           — вернуться домой; crops sethome — «я поставил робота домой»")
+  print("crops enter          — полуавтомат: ввести статы мешков из «Семена от игрока»")
+  print("crops home / sethome — домой / «я поставил робота домой»")
   print("crops clear          — снять всё с поля (спросит)")
   print("crops reset          — забыть состояние (поле не трогает)")
   print("crops log            — последние строки журнала")
@@ -946,22 +1187,11 @@ end
 
 CMDS.targets = function()
   init(false)
-  print("Цели из crops_cfg.lua (по порядку):")
-  for i, t in ipairs(cfg.targets) do
-    local id = D.id(t)
-    print(string.format(" %d. %s%s", i, D.ru(id), (st.jobIndex == i) and "  <- сейчас" or ""))
+  print("Все цели ([руда] — нужна руда/блок под грядкой, * — не во всех сборках IC2):")
+  for i, id in ipairs(D.order) do
+    print(targetLine(i, id) .. ((st.job and st.job.target == id) and "  <- сейчас" or ""))
+    print("     в сундук: " .. D.startText(id))
   end
-  print("")
-  print("Все известные виды IC2:")
-  local ids = {}
-  for id in pairs(D.species) do ids[#ids + 1] = id end
-  table.sort(ids)
-  for _, id in ipairs(ids) do
-    local sp = D.species[id]
-    print(string.format(" %-11s T%d  %s", id, sp.tier, sp.ru))
-  end
-  print("GregTech (только если есть мод): plumbilia argentia coppon tine nickelback oilberries")
-  print("  bobsyeruncleranks diareed blazereed withereed")
 end
 
 CMDS.path = function()
@@ -977,7 +1207,8 @@ CMDS.path = function()
   end
   print("Шанс: " .. sp.chance)
   if sp.needs ~= "" then print("Требования: " .. sp.needs) end
-  if sp.base then print("Можно посадить прямо предметом.") end
+  if sp.ore then print("Под грядкой: " .. sp.ore) end
+  print("В сундук «Семена от игрока»: " .. D.startText(id))
 end
 
 CMDS.status = function()
@@ -985,14 +1216,21 @@ CMDS.status = function()
   header()
   local m, auto = effMode()
   print("Режим: " .. modeRu(m) .. (auto and "  (авто: пока не видел данных растений)" or ""))
-  if not st.job then print("Цель: нет (запусти crops run)"); return end
-  print("Цель: " .. D.ru(st.job.target) .. "   этап: " .. tostring(st.job.phase) .. "   готовых мешков: " .. tostring(st.job.spreadDone or 0) .. "/" .. cfg.spreadCount)
-  print(string.format("Цель статов: Gr ≥ %d (макс %d), Ga ≥ %d, Re ≤ %d", grCap(), grCap(), cfg.goalGain, cfg.maxResistance))
+  if st.final then print("ГОТОВО: " .. shortName(st.final.target) .. (st.final.gr and string.format(" Gr%d Ga%d Re%d", st.final.gr, st.final.ga, st.final.re) or "")) end
+  if not st.job then print("Цель: нет (запусти crops и выбери номер)"); return end
+  print("Цель: " .. D.ru(st.job.target) .. "   этап: " .. phaseRu(st.job.phase))
+  print(string.format("Цель статов: Gr %d, Ga ≥ %d, Re ≤ %d.  Поле: родителей до %d из %d Р-клеток",
+    grCap(), cfg.goalGain, cfg.maxResistance, F.maxP, #F.porder))
+  local spare, top = 0, 0
+  for _, b in pairs(st.bags or {}) do
+    if b.top then top = top + 1 elseif isSpare(b) then spare = spare + 1 end
+  end
+  print("Мешков у робота: запасных " .. spare .. ", топ " .. top .. "/" .. (1 + cfg.spareTop))
   print("Родители:")
   for _, p in ipairs(parentsList()) do
     local r = p.r
-    if r.gr then print(string.format("  %-6s %-28s Gr%2d Ga%2d Re%2d", p.c.key, D.ru(r.id), r.gr, r.ga, r.re))
-    else print(string.format("  %-6s %-28s рост %.1f мин", p.c.key, D.ru(r.id), (r.speed or 0) / 60)) end
+    if r.gr then print(string.format("  %-6s %-22s Gr%2d Ga%2d Re%2d", p.c.key, shortName(r.id), r.gr, r.ga, r.re))
+    else print(string.format("  %-6s %-22s рост %.1f мин", p.c.key, shortName(r.id), (r.speed or 0) / 60)) end
   end
   local s = st.stat or {}
   print(string.format("Обходов: %d, оставлено потомков: %d, убрано: %d, сорняков: %d", s.laps or 0, s.kept or 0, s.removed or 0, s.weeds or 0))
@@ -1009,7 +1247,8 @@ end
 
 CMDS.reset = function()
   pcall(fs.remove, L.STATE)
-  print("Состояние забыто. Поставь робота домой (на зарядку, лицом к полю) и запусти crops run.")
+  pcall(fs.remove, L.STATE .. ".tmp")
+  print("Состояние забыто. Поставь робота домой (на зарядку, лицом к полю), введи crops sethome и crops.")
 end
 
 CMDS.mode = function()
@@ -1024,25 +1263,17 @@ end
 CMDS.goal = function()
   init(false)
   local id = D.id(args[2] or "")
-  if not id or not (D.species[id] or D.gregtech[id]) then print("Неизвестный вид. Список: crops targets"); return end
-  local found
-  for i, t in ipairs(cfg.targets) do if D.id(t) == id then found = i end end
-  if not found then print("Вида нет в targets в crops_cfg.lua — добавь его туда."); return end
-  st.jobIndex = found; st.job = nil
+  if not id or not speciesOk(id) then print("Неизвестный вид. Список: crops targets"); return end
+  startJob(id)
   L.saveState(st)
-  print("Текущая цель: " .. D.ru(id) .. ". Запусти crops run (поле лучше очистить: crops clear).")
-end
-
-CMDS.next = function()
-  init(false)
-  st.jobIndex = (st.jobIndex or 1) + 1; st.job = nil
-  L.saveState(st)
-  print("Перешёл к цели №" .. st.jobIndex)
+  print("Цель: " .. D.ru(id) .. ". Запусти crops run.")
 end
 
 CMDS.sethome = function()
   init(false)
   st.pos = { 0, 0, 0 }
+  L.pos.x, L.pos.z, L.pos.f = cfg.pos.home[1], cfg.pos.home[2], 0
+  L.savePos()
   L.saveState(st)
   print("Запомнил: робот дома (над зарядкой), смотрит в сторону поля.")
 end
@@ -1063,7 +1294,7 @@ CMDS.scan = function()
     local ch = ({ air = ".", stick = "#", weed = "w", other = "?", unknown = "!" })[s.kind] or "C"
     rows[c.z] = rows[c.z] or {}
     rows[c.z][c.x] = ch
-    if s.kind == "crop" then print(string.format("  %-6s %-26s Gr%s Ga%s Re%s размер %s/%s", c.key, D.ru(s.id),
+    if s.kind == "crop" then print(string.format("  %-6s %-22s Gr%s Ga%s Re%s размер %s/%s", c.key, shortName(s.id),
       tostring(s.gr), tostring(s.ga), tostring(s.re), tostring(s.size), tostring(s.maxSize))) end
   end
   L.goP(cfg.pos.home); L.faceHome(); save()
@@ -1108,19 +1339,18 @@ CMDS.test = function()
       inv and (" — инвентарь " .. inv .. " слотов") or ""))
   end
   print("5) Определяю режим (обход поля, при необходимости пробная посадка)...")
-  local m, why = detect(true)
+  local m, why = detect()
   if m then st.detected = m end
   L.goP(cfg.pos.home); L.faceHome(); save()
   if m == "full" then
     print("РЕЖИМ: ПОЛНЫЙ — геоанализатор отдаёт вид и Growth/Gain/Resistance (" .. tostring(why) .. ").")
-    print("Робот сам выведет цели и прокачает статы до Gr " .. cfg.goalGrowth .. " / Ga " .. cfg.goalGain .. " / Re ≤ " .. cfg.maxResistance .. ".")
   elseif m == "fallback" then
     print("РЕЖИМ: РЕЗЕРВНЫЙ — " .. tostring(why) .. ".")
     print("Вид робот узнаёт по урожаю, статы — только косвенно (скорость роста).")
     print("Для точных статов: crops mode semi + Анализатор агрокультур (см. гайд).")
   else
     print("РЕЖИМ НЕ ОПРЕДЕЛЁН: " .. tostring(why))
-    print("crops run всё равно можно запускать: робот переключится сам, как только увидит данные растения.")
+    print("crops всё равно можно запускать: робот переключится сам, как только увидит данные растения.")
   end
 end
 
@@ -1135,7 +1365,7 @@ CMDS.enter = function()
     if L.kindOf(e.st) == "bag" then
       n = n + 1
       io.write(string.format("Слот %d: %s. Введи Gr Ga Re (например 21 31 0), Enter — пропустить: ", e.slot, tostring(e.st.label)))
-      local line = io.read() or ""
+      local line = readLine() or ""
       local gr, ga, re = line:match("(%d+)%D+(%d+)%D+(%d+)")
       if gr then
         st.entered[e.slot] = { gr = tonumber(gr), ga = tonumber(ga), re = tonumber(re), label = e.st.label, id = D.idFromLabel(e.st.label) }
@@ -1149,52 +1379,91 @@ end
 CMDS.clear = function()
   if not init(true) then return end
   io.write("Снять ВСЕ растения и палки с поля? Мешки родителей цели уйдут в «Готовые семена». (y/n): ")
-  local a = (io.read() or ""):lower()
+  local a = (readLine() or ""):lower()
   if a ~= "y" and a ~= "д" then print("Отмена."); return end
-  if not st.job then startJob() end
-  clearField(true)
+  clearField(st.job ~= nil)
   L.goP(cfg.pos.home); L.faceHome(); save()
   print("Поле очищено.")
+end
+
+local function runLoop()
+  chargeIfNeeded()
+  resync()
+  local m, auto = effMode()
+  if auto then print("Режим: авто — определю по первому посаженному растению.  Q — остановиться после обхода.")
+  else print("Режим: " .. modeRu(m) .. ".  Q — остановиться после обхода.") end
+  L.stopRequested = false
+  while not L.stopRequested do
+    if phase() == "finish" then
+      local ok, res = pcall(finish)
+      if ok and res then showReady(); return end
+      if not ok then
+        if tostring(res):find("interrupted") then error(res, 0) end
+        L.log("ОШИБКА при сборе поля: " .. tostring(res)); save(); L.sleep(10)
+      end
+    else
+      local ok, err = pcall(lap)
+      if not ok then
+        if tostring(err):find("interrupted") then L.stopRequested = true; break end
+        L.log("ОШИБКА в обходе: " .. tostring(err))
+        save()
+        L.sleep(10)
+        pcall(function() L.goP(cfg.pos.home) end)
+      end
+      if L.stopRequested then break end
+      if phase() ~= "finish" then
+        L.goP(cfg.pos.home); L.faceHome(); save()
+        L.sleep(cfg.lapPause)
+      end
+    end
+  end
+  pcall(function() L.goP(cfg.pos.home); L.faceHome() end)
+  save()
+  print("Остановлен. Состояние сохранено: crops продолжит с того же места.")
 end
 
 CMDS.run = function()
   if not init(true) then return end
   header()
-  if not st.pos then print("Считаю, что робот стоит дома (над зарядкой) лицом к полю. Если нет — поставь и введи crops sethome.") end
-  if not startJob() then print("Все цели из crops_cfg.lua выполнены или недоступны. Измени targets."); return end
-  local m = effMode()
-  print("Режим: " .. modeRu(m) .. ".  Q — остановиться после обхода.")
-  L.stopRequested = false
-  while not L.stopRequested do
-    local ok, err = pcall(lap)
-    if not ok then
-      if tostring(err):find("interrupted") then L.stopRequested = true; break end
-      L.log("ОШИБКА в обходе: " .. tostring(err))
-      save()
-      L.sleep(10)
-      pcall(function() L.goP(cfg.pos.home) end)
-    end
-    if st.job and st.job.phase == "done" then
-      local spread = st.job
-      L.log("Цель выполнена: " .. D.ru(spread.target))
-      pcall(clearField, true)
-      st.jobIndex = (st.jobIndex or 1) + 1
-      st.job = nil
-      if not startJob() then L.log("ВСЕ ЦЕЛИ ГОТОВЫ. Семена — в сундуке «Готовые семена»."); break end
-    end
-    if L.stopRequested then break end
-    L.goP(cfg.pos.home); L.faceHome(); save()
-    L.sleep(cfg.lapPause)
+  if cfg.oldCfg then print("Заметка: crops_cfg.lua от версии 1.x — поле беру целиком, цель выбирается в меню. Новый файл: установщик, ответ y на вопрос о настройках.") end
+  -- если стоим над зарядкой — мы дома (после рестарта сервера позиция могла сбиться)
+  local under = L.scan()
+  if under.block and under.block:lower():find("charger") then
+    L.pos.x, L.pos.z = cfg.pos.home[1], cfg.pos.home[2]; L.savePos()
   end
-  pcall(function() L.goP(cfg.pos.home); L.faceHome() end)
-  save()
-  print("Остановлен. Состояние сохранено: crops run продолжит с того же места.")
+  if st.final then
+    if L.find("bag") then showReady(); return end
+    print("Семечко «" .. shortName(st.final.target) .. "» уже забрали из робота.")
+    if AUTO then print("Новая цель: crops menu"); return end
+    st.final = nil; st.job = nil; save()
+  end
+  if not st.job or phase() == "done" then
+    if AUTO then print("Цель не выбрана: введи crops и выбери номер."); return end
+    if not chooseTarget() then print("Выход."); return end
+  elseif not AUTO then
+    print("Продолжаю: " .. shortName(target()) .. ", этап: " .. phaseRu(phase()) .. ".")
+    print("Enter — продолжить, M — выбрать другую цель (сам продолжу через " .. cfg.resumeWait .. " с).")
+    local k = waitKey(cfg.resumeWait)
+    if k == "m" or k == "ь" then
+      if not chooseTarget() then print("Выход."); return end
+    end
+  end
+  runLoop()
+end
+
+CMDS.menu = function()
+  if not init(true) then return end
+  header()
+  if st.final and L.find("bag") then print("В роботе лежит готовое семечко — забери его, прежде чем выводить новое.") end
+  if not chooseTarget() then print("Выход."); return end
+  runLoop()
 end
 
 local fn = CMDS[cmd]
 if not fn then print("Неизвестная команда: " .. cmd); CMDS.help(); return end
 local ok, err = pcall(fn)
 if not ok then
-  if tostring(err):find("interrupted") then print("Прервано."); pcall(save) return end
+  if tostring(err):find("interrupted") then print("Прервано."); if st then pcall(save) end return end
   print("Ошибка: " .. tostring(err))
+  if cmd == "run" and AUTO then error(err, 0) end  -- run.lua перезапустит
 end

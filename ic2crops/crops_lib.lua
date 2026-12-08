@@ -10,6 +10,8 @@ local L = {}
 L.DIR = "/home/crops"
 L.STATE = L.DIR .. "/crops_state.dat"
 L.LOG = L.DIR .. "/crops.log"
+L.POS = L.DIR .. "/crops_pos.dat"
+L.VERSION = "2.0"
 
 local function loadMod(name)
   local fn, err = loadfile(L.DIR .. "/" .. name .. ".lua")
@@ -72,13 +74,17 @@ function L.sleep(sec)
 end
 
 ---------------------------------------------------------------- состояние
-function L.loadState()
-  local f = io.open(L.STATE, "r")
-  if not f then return {} end
+local function readTable(path)
+  local f = io.open(path, "r")
+  if not f then return nil end
   local s = f:read("*a"); f:close()
   local ok, t = pcall(serialization.unserialize, s)
   if ok and type(t) == "table" then return t end
-  return {}
+  return nil
+end
+-- состояние; если основной файл пропал/битый (сбой во время записи) — берём .tmp
+function L.loadState()
+  return readTable(L.STATE) or readTable(L.STATE .. ".tmp") or {}
 end
 function L.saveState(st)
   local ok, s = pcall(serialization.serialize, st)
@@ -86,7 +92,8 @@ function L.saveState(st)
   local tmp = L.STATE .. ".tmp"
   local f = io.open(tmp, "w")
   if not f then return false end
-  f:write(s); f:close()
+  local wok = f:write(s); f:close()
+  if not wok then L.log("не записать состояние (диск полон?)"); return false end
   local fs = require("filesystem")
   pcall(fs.remove, L.STATE)
   if not fs.rename(tmp, L.STATE) then
@@ -98,24 +105,44 @@ end
 ---------------------------------------------------------------- движение
 -- координаты: x вперёд от дома (на восток, если дом смотрит на восток), z вправо. facing 0=+x 1=+z 2=-x 3=-z
 L.pos = { x = 0, z = 0, f = 0 }
+-- позиция пишется в маленький файл после КАЖДОГО шага/поворота: после рестарта сервера робот знает, где он
+function L.savePos()
+  local f = io.open(L.POS, "w")
+  if f then f:write(string.format("%d %d %d", L.pos.x, L.pos.z, L.pos.f)); f:close() end
+end
+function L.loadPos()
+  local f = io.open(L.POS, "r")
+  if not f then return false end
+  local s = f:read("*a") or ""; f:close()
+  local x, z, fc = s:match("(%-?%d+)%s+(%-?%d+)%s+(%d+)")
+  if not x then return false end
+  L.pos.x, L.pos.z, L.pos.f = tonumber(x), tonumber(z), tonumber(fc) % 4
+  return true
+end
 local function turnTo(f)
   local d = (f - L.pos.f) % 4
   if d == 1 then L.R.turnRight()
   elseif d == 2 then L.R.turnAround()
   elseif d == 3 then L.R.turnLeft() end
-  L.pos.f = f
+  if d ~= 0 then L.pos.f = f; L.savePos() end
 end
+L.blockWait = 120   -- сколько секунд ждать, если путь занят (игрок, моб, блок)
 local function step()
-  for i = 1, 40 do
+  local i = 0
+  local t0 = computer.uptime()
+  while true do
+    i = i + 1
     local ok, why = L.R.forward()
     if ok then
       if L.pos.f == 0 then L.pos.x = L.pos.x + 1
       elseif L.pos.f == 1 then L.pos.z = L.pos.z + 1
       elseif L.pos.f == 2 then L.pos.x = L.pos.x - 1
       else L.pos.z = L.pos.z - 1 end
+      L.savePos()
       return true
     end
-    if i == 1 or i % 10 == 0 then L.log("путь занят (" .. tostring(why) .. "), жду...") end
+    if computer.uptime() - t0 > L.blockWait then break end
+    if i == 1 or i % 15 == 0 then L.log("!! Путь занят (" .. tostring(why) .. ") у клетки " .. L.pos.x .. "," .. L.pos.z .. " — жду. Убери блок/моба над полем.") end
     L.sleep(1)
   end
   error("робот не может пройти в " .. L.pos.x .. "," .. L.pos.z .. " (что-то стоит на высоте робота)", 0)
@@ -432,6 +459,51 @@ function L.listChest()
   return t
 end
 
+---------------------------------------------------------------- экран
+-- крупные буквы 5×5 для «СЕМЕЧКО ГОТОВО»
+local BIG = {
+  ["С"] = { " ████", "█    ", "█    ", "█    ", " ████" },
+  ["Е"] = { "█████", "█    ", "████ ", "█    ", "█████" },
+  ["М"] = { "█   █", "██ ██", "█ █ █", "█   █", "█   █" },
+  ["Ч"] = { "█   █", "█   █", " ████", "    █", "    █" },
+  ["К"] = { "█   █", "█  █ ", "███  ", "█  █ ", "█   █" },
+  ["О"] = { " ███ ", "█   █", "█   █", "█   █", " ███ " },
+  ["Г"] = { "█████", "█    ", "█    ", "█    ", "█    " },
+  ["Т"] = { "█████", "  █  ", "  █  ", "  █  ", "  █  " },
+  ["В"] = { "████ ", "█   █", "████ ", "█   █", "████ " },
+  [" "] = { "  ", "  ", "  ", "  ", "  " },
+}
+local function chars(s)
+  local t = {}
+  for ch in s:gmatch("[%z\1-\127\194-\244][\128-\191]*") do t[#t + 1] = ch end
+  return t
+end
+function L.bigLines(word)
+  local rows = { "", "", "", "", "" }
+  for _, ch in ipairs(chars(word)) do
+    local g = BIG[ch] or BIG[" "]
+    for r = 1, 5 do rows[r] = rows[r] .. g[r] .. " " end
+  end
+  return rows
+end
+function L.bigText(words)
+  local ok, term = pcall(require, "term")
+  if ok and term and term.clear then pcall(term.clear) end
+  for _, w in ipairs(words) do
+    for _, line in ipairs(L.bigLines(w)) do print(line) end
+    print("")
+  end
+end
+-- важное сообщение: на экран сразу, в журнал не чаще раза в every секунд (по ключу)
+L.alerts = {}
+function L.alert(key, msg, every)
+  local now = computer.uptime()
+  local last = L.alerts[key]
+  if last and now - last < (every or 300) then return end
+  L.alerts[key] = now
+  L.log("!! " .. msg)
+end
+
 ---------------------------------------------------------------- поле
 function L.buildField(cfg)
   local N = math.max(3, math.floor(tonumber(cfg.fieldSize) or 9))
@@ -469,11 +541,18 @@ function L.buildField(cfg)
       if c then route[#route + 1] = c end
     end
   end
-  -- порядок посадки родителей: от центра
+  -- порядок посадки родителей: от центра (при равном расстоянии — по x, потом по z, числами)
   local porder = {}
   for _, c in ipairs(cells) do if c.t == "P" then porder[#porder + 1] = c end end
-  table.sort(porder, function(a, b) if a.d ~= b.d then return a.d < b.d end return a.key < b.key end)
+  table.sort(porder, function(a, b)
+    if a.d ~= b.d then return a.d < b.d end
+    if a.x ~= b.x then return a.x < b.x end
+    return a.z < b.z
+  end)
   for i, c in ipairs(porder) do c.rank = i end
+  -- сколько Р-клеток занимать: maxParents = 0 / nil / "all" -> все
+  local mp = tonumber(cfg.maxParents)
+  if not mp or mp <= 0 or mp > #porder then mp = #porder end
   local function neighbors(c)
     local t = {}
     for _, d in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
@@ -482,7 +561,7 @@ function L.buildField(cfg)
     end
     return t
   end
-  return { N = N, cells = cells, byKey = byKey, route = route, porder = porder, neighbors = neighbors }
+  return { N = N, cells = cells, byKey = byKey, route = route, porder = porder, neighbors = neighbors, maxP = mp }
 end
 
 return L

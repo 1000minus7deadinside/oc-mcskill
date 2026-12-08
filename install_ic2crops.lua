@@ -271,6 +271,7 @@ local PLAN = {
   { "ic2crops/ic2crops_test.lua", "ic2crops_test.lua" },
   { "ic2crops/crop_probe.lua",    "crop_probe.lua" },
   { "ic2crops/setup.lua",         "setup.lua" },
+  { "ic2crops/run.lua",           "run.lua" },
 }
 local CFG = { "ic2crops/crops_cfg.lua", "crops_cfg.lua" }
 
@@ -364,7 +365,7 @@ local function main()
     print("Не удалось загрузить setup.lua: " .. tostring(loadErr))
   else
     print("")
-    local auto = askYN("Запускать «crops run» сам при включении робота (файл /home/.shrc)? (y/n): ")
+    local auto = askYN("Запускать робота сам при включении (после рестарта сервера)? (y/n): ")
     local ok, err = pcall(fn, auto and "autorun" or nil)
     if not ok then print("setup.lua: " .. tostring(err)) end
     if not auto then print("Автозапуск не включаю. Позже:  /home/crops/setup.lua autorun") end
@@ -376,9 +377,9 @@ local function main()
   print("")
   print("1) Поставь робота над Зарядным устройством, лицом к полю.")
   print("2) Проверка и выбор режима:   ic2crops_test")
-  print("3) Запуск:                    crops run   (Q — стоп)")
-  print("   Справка по командам:       crops")
-  print("Настройки (цели и т.д.):      edit /home/crops/crops_cfg.lua")
+  print("3) Запуск и меню целей:       crops   (номер цели, Q — стоп)")
+  print("   Справка по командам:       crops help")
+  print("Настройки:                    edit /home/crops/crops_cfg.lua")
   print("========================================")
 end
 
