@@ -29,6 +29,7 @@ end
 function U:fill(x, y, w, h, bg) self.gpu.setBackground(bg or U.C.bg); self.gpu.fill(x, y, w, h, " ") end
 function U:clear(title, right)
   self.hits = {}
+  self.gen = (self.gen or 0) + 1   -- номер экрана: старые касания к новому экрану не применяются
   self:fill(1, 1, self.w, self.h, U.C.bg)
   self:fill(1, 1, self.w, 1, U.C.head)
   self:text(2, 1, self:cut(title or "", self.w - 2), U.C.text, U.C.head)

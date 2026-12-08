@@ -17,7 +17,8 @@ local Hud = require("shop_hud")
 local Saver = require("shop_saver")
 local args = { ... }
 local COL = U.C
-local pricesText, allBalsText  -- объявлены заранее: используются в меню владельца выше по файлу
+-- объявлены заранее: используются в меню владельца выше по файлу (иначе «attempt to call a nil value»)
+local pricesText, allBalsText, pickCurrency, curBalOf
 
 L.mkdir(DIR)
 local LC_PATH, CFG_PATH = DIR .. "local.cfg", DIR .. "shop.cfg"
@@ -26,7 +27,9 @@ local cfg = L.load(CFG_PATH, nil) or C.default()
 C.migrate(cfg)
 local ui, net, bank, trade
 local pim, me, modem
-local S = { pairUntil = 0, nextFlush = 0, nextSync = 0, meCache = nil, meSort = nil }
+local S = { pairUntil = 0, nextFlush = 0, nextSync = 0, meCache = nil, meSort = nil, noTimeout = false, balCache = {} }
+-- выход из программы (меню владельца) и Ctrl+Alt+C владельца: пробрасываются наверх, не считаются ошибкой
+local function isQuit(err) return err == "выход" or err == "interrupted" or err == "перенастройка" end
 
 ---------------------------------------------------------------- компоненты
 local function comp(kind)
@@ -50,19 +53,34 @@ local function rawPull(timeout)
     local ev = table.remove(evHold, 1)
     return table.unpack(ev, 1, ev.n or #ev)
   end
-  if computer.pullSignal then return computer.pullSignal(timeout) end
+  if computer.pullSignal then
+    -- если OpenOS бросает «interrupted» (Ctrl+Alt+C) — превращаем в событие: решает waitEvent (только владелец)
+    local res = table.pack(pcall(computer.pullSignal, timeout))
+    if res[1] then return table.unpack(res, 2, res.n) end
+    if tostring(res[2]):find("interrupted", 1, true) then return "interrupted" end
+    error(res[2], 0)
+  end
   local ok, a, b, c, d, e, f, g, h = pcall(event.pull, timeout)
   if not ok then return "interrupted" end
   return a, b, c, d, e, f, g, h
 end
 local function onNet(ev) if net then local m = net:accept(ev); if m then handleMsg(m) end end end
+-- метка экрана: касание, сделанное на старом экране, не нажмёт кнопку на новом
+local function stampEv(ev) if ev and ev[1] == "touch" and ev.gen == nil then ev.gen = ui and ui.gen or 0 end return ev end
+-- безопасная «передышка» для длинных циклов (список МЭ и т.п.): событие не теряется, а кладётся в очередь
+-- ставим при каждом запуске: после повторного «shop» старая функция писала бы в старую очередь
+_G.SHOP_YIELD = function()
+  if not computer.pullSignal then return end
+  local ok, a = pcall(function() return table.pack(computer.pullSignal(0)) end)
+  if ok and a and a[1] then evHold[#evHold + 1] = stampEv(a) end
+end
 local function drain()
   while net and #net.pending > 0 do
     local m = table.remove(net.pending, 1)
     if m.ev then evHold[#evHold + 1] = m.ev elseif not m.ev then handleMsg(m) end
   end
 end
-local syncCfg, slog, hud, hudSt
+local syncCfg, slog, hudSt
 local function periodic()
   local now = computer.uptime()
   if trade and now >= S.nextFlush then S.nextFlush = now + 10; pcall(trade.flush, trade) end
@@ -78,7 +96,7 @@ local function periodic()
       end
     end
   end
-  if hud and hudSt and lc and (lc.hud or {}).on and now >= (S.nextHud or 0) then
+  if hudSt and lc and (lc.hud or {}).on and now >= (S.nextHud or 0) then
     S.nextHud = now + ((lc.hud and lc.hud.interval) or 2)
     pcall(S.hudTick)
   end
@@ -94,14 +112,18 @@ local function keyAllowed(who, player)
 end
 -- kind: touch, key, clip, left, timeout. Left при watch разворачивает сеанс (error "left").
 local function waitEvent(who, timeout, watch)
-  local deadline = computer.uptime() + (timeout or 90)
+  timeout = timeout or 90
+  -- в мастере настройки таймеров нет: ждём, пока человек не нажмёт
+  if S.noTimeout and timeout >= 5 then timeout = math.huge end
+  local deadline = computer.uptime() + timeout
   local nextCheck = computer.uptime() + 1
   while true do
     drain(); periodic()
     local ev = table.pack(rawPull(math.max(0, math.min(1, deadline - computer.uptime()))))
     local n = ev[1]
     if n == "touch" then
-      if who == nil or sameNick(ev[6], who) then return "touch", ev[3], ev[4], ev[6] end
+      local stale = ev.gen ~= nil and ui ~= nil and ev.gen ~= ui.gen
+      if not stale and (who == nil or sameNick(ev[6], who)) then return "touch", ev[3], ev[4], ev[6] end
     elseif n == "player_on" then
       return "player_on", ev[2]
     elseif n == "key_down" then
@@ -114,7 +136,8 @@ local function waitEvent(who, timeout, watch)
     elseif n == "player_off" and watch and who and (sameNick(ev[2], who) or ev[2] == who) then
       error("left", 0)
     elseif n == "interrupted" then
-      -- Ctrl+C / Ctrl+Alt+C: игнорируем всегда. Выход только из меню владельца.
+      -- Ctrl+Alt+C: покупатель выйти не может. Владелец (в своём меню) — выходит в OpenOS.
+      if who and C.isOwner(cfg, who) then error("interrupted", 0) end
     end
     local now = computer.uptime()
     if watch and now >= nextCheck then
@@ -124,10 +147,16 @@ local function waitEvent(who, timeout, watch)
     if now > deadline then return "timeout" end
   end
 end
+-- только касание экрана: player_on / player_off и прочее пропускаем
 local function waitTouch(who, timeout, watch)
-  local kind, a, b, c = waitEvent(who, timeout, watch)
-  if kind == "touch" then return a, b, c end
-  return nil, kind
+  local deadline = computer.uptime() + (timeout or 90)
+  while true do
+    local left = deadline - computer.uptime()
+    if left <= 0 and not S.noTimeout then return nil, "timeout" end
+    local kind, a, b, c = waitEvent(who, math.max(left, 0.05), watch)
+    if kind == "touch" then return a, b, c end
+    if kind == "timeout" and computer.uptime() >= deadline and not S.noTimeout then return nil, "timeout" end
+  end
 end
 -- opts.confirm: клавиши не подтверждают покупку (Enter игнорируется, Escape = отмена)
 -- opts.keys: вернуть нажатие клавиши вызывающему
@@ -418,8 +447,10 @@ end
 function syncCfg()
   if lc.role == "main" or not net or not lc.main then return end
   local r = net:request(lc.main, "getcfg", { i = 1 }, 3, 2)
-  if not r or not r.ok then return false end
-  if r.ver == cfg.ver then return true end
+  if not r or not r.ok then S.linkOk = false; return false end
+  S.linkOk = true
+  -- пропускаем только если эту версию уже получили в этом запуске (локальный cfg может быть «по умолчанию» с тем же номером)
+  if r.ver == cfg.ver and S.syncedVer == r.ver then return true end
   local parts, ver = { r.data }, r.ver
   for i = 2, L.int(r.n, 1, 200) or 1 do
     local p = net:request(lc.main, "getcfg", { i = i }, 3, 2)
@@ -431,21 +462,25 @@ function syncCfg()
   cfg = new
   C.migrate(cfg)
   saveCfg()
+  S.syncedVer = ver
   L.log("НАСТРОЙКИ: получена версия", ver)
   return true
 end
 local function cfgOp(op, nick)
   if not C.isOwner(cfg, nick) then return nil, "только владелец" end
   if lc.role == "main" then
-    if op.op == "pair" then S.pairUntil = computer.uptime() + 180; return true end
+    -- окно добавления ПК: открыто, пока не добавят ПК или владелец не нажмёт ЗАКРЫТЬ (без таймера)
+    if op.op == "pair" then S.pairUntil = math.huge; S.pairAdded = nil; L.log("СЕТЬ: окно добавления ПК открыто", nick); return true end
+    if op.op == "unpair" then S.pairUntil = 0; return true end
+    if op.op == "pairstat" then return true, nil, computer.uptime() < S.pairUntil, S.pairAdded end
     local ok, err = C.apply(cfg, op)
     if ok then saveCfg(); L.log("НАСТРОЙКИ:", nick, op.op) end
     return ok, err
   end
   local r = net and net:request(lc.main, "cfgop", { op = op, by = nick }, 3, 3)
   if not r then return nil, "главный ПК не отвечает" end
-  if r.ok then S.nextSync = 0; syncCfg() end
-  return r.ok, r.err
+  if r.ok and op.op ~= "pairstat" and op.op ~= "unpair" and op.op ~= "pair" then S.nextSync = 0; syncCfg() end
+  return r.ok, r.err, r.open, r.added
 end
 
 ---------------------------------------------------------------- список предметов МЭ (для настройки)
@@ -479,7 +514,7 @@ local function meQuery(q, p, per, sort, exclude)
   q = tostring(q or "")
   local list, err
   if me then list, err = meListLocal(p == 1 and q == "")
-  elseif lc.role == "main" then
+  elseif lc and lc.role == "main" then
     for addr in pairs(cfg.nodes) do
       if addr ~= exclude and net then
         local r = net:request(addr, "melist", { q = q, p = p, per = per, sort = sort }, 3, 1)
@@ -488,7 +523,8 @@ local function meQuery(q, p, per, sort, exclude)
     end
     return { ok = false, err = "ни у одного ПК нет МЭ-интерфейса" }
   else
-    return (net and net:request(lc.main, "melist", { q = q, p = p, per = per, sort = sort }, 4, 2)) or { ok = false, err = "главный ПК не отвечает" }
+    if not (net and lc and lc.main) then return { ok = false, err = "к этому ПК не подключён МЭ-интерфейс" } end
+    return net:request(lc.main, "melist", { q = q, p = p, per = per, sort = sort }, 4, 2) or { ok = false, err = "главный ПК не отвечает" }
   end
   if not list then return { ok = false, err = err } end
   local idx = L.searchFilter(list, q, function(it) return it.low or L.lower(it.label or "") end)
@@ -663,8 +699,12 @@ function handleMsg(m)
         local ok, err = C.apply(cfg, { op = "node_add", addr = m.from, role = b.role, name = b.name })
         if ok then
           saveCfg(); L.log("СЕТЬ: добавлен ПК", m.from, tostring(b.name))
+          S.pairUntil = 0; S.pairAdded = tostring(b.name or m.from)   -- ПК добавлен — окно закрываем
           net:reply(m, { ok = true, name = cfg.name, ver = cfg.ver })
         else L.log("СЕТЬ: не добавлен ПК", m.from, err) end
+      elseif cfg.nodes[m.from] then
+        -- уже добавленный ПК повторил «привет» (ответ потерялся / повторная настройка) — просто подтверждаем
+        net:reply(m, { ok = true, name = cfg.name, ver = cfg.ver })
       end
     elseif m.t == "bank" then
       local by = type(b.by) == "string" and b.by or nil
@@ -675,11 +715,11 @@ function handleMsg(m)
       local i = L.int(b.i, 1, n) or 1
       net:reply(m, { ok = true, ver = cfg.ver, n = n, data = S.cfgStr:sub((i - 1) * 6000 + 1, i * 6000) })
     elseif m.t == "cfgop" then
-      local ok, err
+      local ok, err, open, added
       if type(b.op) ~= "table" or type(b.by) ~= "string" or not C.isOwner(cfg, b.by) then ok, err = nil, "только владелец"
       elseif b.op.op == "import" then ok, err = nil, "импорт — только на главном ПК"
-      else ok, err = cfgOp(b.op, b.by) end
-      net:reply(m, { ok = ok == true, err = err, ver = cfg.ver })
+      else ok, err, open, added = cfgOp(b.op, b.by) end
+      net:reply(m, { ok = ok == true, err = err, ver = cfg.ver, open = open, added = added })
     elseif m.t == "melist" then
       net:reply(m, meQuery(b.q, b.p, b.per, b.sort, m.from))
     elseif m.t == "logsync" then
@@ -1090,6 +1130,7 @@ local function admAccounts(who)
         local n = inputNumber(who, false, { title = id == "plus" and "Начислить" or "Списать", lines = "Сколько " .. C.curShort(cfg, cur) .. "? Записывается в журнал." })
         if n then
           local rr = bankCall({ op = "adjust", tx = L.newId(), nick = nick, delta = id == "plus" and n or -n, by = who, cur = cur })
+          S.balCache = {}
           if rr and rr.ok then
             e.bals = e.bals or {}
             e.bals[tostring(cur)] = rr.bal
@@ -1117,15 +1158,50 @@ local function admStuck(who)
     say(who, "Готово", rr and rr.ok and "Закрыто" or ("Ошибка: " .. tostring(rr and rr.err)), nil, 5)
   end
 end
+-- код сети группами по 4 цифры: 0123 4567 8901
+local function codeGroups(s)
+  s = tostring(s or "")
+  return (s:gsub("(%d%d%d%d)", "%1 "):gsub("%s+$", ""))
+end
+-- окно «ДОБАВИТЬ ПК»: без таймера. Закрывается само, когда ПК добавлен, или кнопкой ЗАКРЫТЬ.
+local function pairScreen(who)
+  local ok, err = cfgOp({ op = "pair" }, who)
+  if not ok then say(who, "Добавление ПК", tostring(err or "не получилось"), COL.bad); return end
+  local function draw(extra, col)
+    ui:clear("ДОБАВЛЕНИЕ ПК — жду новый ПК", who)
+    ui:para(3, 3, ui.w - 6, "Главный ПК ждёт новый ПК. Время не ограничено.\n\nНа новом ПК:\n1) shop setup\n2) ЕЩЁ ОДИН ПК (или ЛОГ-ПК)\n3) введите код сети и нажмите ПОДТВЕРДИТЬ\n4) нажмите ПОДКЛЮЧИТЬ", COL.text)
+    ui:center(13, "КОД СЕТИ:  " .. codeGroups(lc.secret), COL.grn)
+    if extra then ui:center(15, extra, col or COL.dim) end
+    ui:bar({ { "close", "ЗАКРЫТЬ", COL.bad } })
+  end
+  draw()
+  local nextPoll = 0
+  while true do
+    local id = pick(who, 1)
+    if id == "close" then cfgOp({ op = "unpair" }, who); return end
+    local now = computer.uptime()
+    if now >= nextPoll then
+      nextPoll = now + ((lc.role == "main") and 0 or 3)
+      local okS, errS, open, added = cfgOp({ op = "pairstat" }, who)
+      if okS and not open then
+        S.pairAdded = nil
+        say(who, "Готово", added and ("Новый ПК добавлен: " .. tostring(added)) or "Окно добавления закрыто.", added and COL.ok or COL.warn)
+        return
+      elseif not okS then
+        draw("Нет связи с главным ПК: " .. tostring(errS) .. ". Пробую снова…", COL.warn)
+      end
+    end
+  end
+end
 local function admNet(who)
   while true do
     ui:clear("ПК СЕТИ", who)
     ui:text(3, 3, "Роль этого ПК: " .. (lc.role == "main" and "ГЛАВНЫЙ" or "терминал"), COL.yel)
-    ui:text(3, 4, "Код сети: " .. tostring(lc.secret), COL.grn)
+    ui:text(3, 4, "Код сети: " .. codeGroups(lc.secret), COL.grn)
     ui:text(3, 5, "Подключено ПК: " .. nodeCount() .. (net and ("   отброшено чужих сообщений: " .. net.dropped) or "   (нет сетевой карты)"))
     local y = 7
     for addr, n in pairs(cfg.nodes) do if y < 15 then ui:text(5, y, ui:cut(n.name .. "  " .. addr, ui.w - 8), COL.dim); y = y + 1 end end
-    ui:btn("pair", 3, 16, 24, 3, "ДОБАВИТЬ ПК (3 мин)", COL.ok); ui:btn("del", 29, 16, 24, 3, "УДАЛИТЬ ВСЕ ПК", COL.bad)
+    ui:btn("pair", 3, 16, 24, 3, "ДОБАВИТЬ ПК", COL.ok); ui:btn("del", 29, 16, 24, 3, "УДАЛИТЬ ВСЕ ПК", COL.bad)
     ui:btn("exp", 55, 16, 24, 3, "ЭКСПОРТ НА ДИСКЕТУ", COL.sel)
     local bar = { { "back", "НАЗАД" } }
     if lc.role == "main" then table.insert(bar, 1, { "imp", "ИМПОРТ С ДИСКЕТЫ", COL.sel }) end
@@ -1133,8 +1209,7 @@ local function admNet(who)
     local id = pick(who, 120)
     if not id or id == "back" then return end
     if id == "pair" then
-      local ok, err = cfgOp({ op = "pair" }, who)
-      say(who, "Добавление ПК", ok and ("3 минуты главный ПК принимает новые ПК. На новом ПК запустите shop setup, выберите ЕЩЁ ОДИН ПК и введите код сети: " .. tostring(lc.secret)) or err, ok and COL.ok or COL.bad, 30)
+      pairScreen(who)
     elseif id == "del" then
       ui:clear("Удалить все ПК из сети?", who); ui:para(3, 4, ui.w - 6, "Терминалы перестанут работать, пока их не добавят снова. Удобно, если код сети мог утечь (тогда ещё и смените код: shop setup на главном ПК).")
       ui:bar({ { "yes", "ДА", COL.bad }, { "no", "НЕТ" } })
@@ -1174,7 +1249,7 @@ local function admSettings(who)
     ui:text(3, 5, "Владельцы: " .. table.concat(cfg.owners, ", "), COL.yel)
     ui:btn("cap", 3, 8, 24, 3, "ЛИМИТ ЗА РАЗ"); ui:btn("own", 55, 8, 24, 3, "+ ВЛАДЕЛЕЦ", COL.ok)
     ui:btn("unown", 55, 12, 24, 3, "− ВЛАДЕЛЕЦ", COL.bad)
-    if lc.role ~= "main" or true then ui:btn("exit", 3, 12, 24, 3, "ВЫЙТИ В OpenOS", COL.btn2) end
+    ui:btn("exit", 3, 12, 24, 3, "ВЫЙТИ В OpenOS", COL.btn2)   -- на любой роли
     ui:bar({ { "back", "НАЗАД" } })
     local id = pick(who, 120)
     if not id or id == "back" then return end
@@ -1219,25 +1294,35 @@ local function adminMenu(who)
     local f = ({ goods = admGoods, sc = admScupka, money = admMoney, acc = admAccounts, net = admNet, set = admSettings, log = function(w) if lc.role=="log" then return S.logMenu(w) end return admLog(w) end, stuck = admStuck, hud = function(w) return S.admHud(w) end, saver = function(w) return S.admSaver(w) end })[id]
     if f then
       local ok, err = pcall(f, who)
-      if not ok then if err == "выход" then error(err, 0) end L.log("ОШИБКА меню:", err); say(who, "Ошибка", tostring(err), COL.bad, 10) end
+      if not ok then if isQuit(err) then error(err, 0) end L.log("ОШИБКА меню:", err); say(who, "Ошибка", tostring(err), COL.bad, 10) end
     end
   end
 end
 
 ---------------------------------------------------------------- покупатель
+-- баланс с коротким кэшем (3 с): одна перерисовка экрана = один запрос к банку, а не 2–3
 local function getBal(nick)
+  local key = L.nickKey(nick) or tostring(nick)
+  local c = S.balCache[key]
+  local now = computer.uptime()
+  if c and now - c.t < 3 then return c.bal, c.owed, c.bals end
   local r = bankCall({ op = "bal", nick = nick })
-  if r and r.ok then return r.bal, r.owed or 0, r.bals or { ["1"] = r.bal } end
+  if r and r.ok then
+    c = { t = now, bal = r.bal, owed = r.owed or 0, bals = r.bals or { ["1"] = r.bal } }
+    S.balCache[key] = c
+    return c.bal, c.owed, c.bals
+  end
   return nil
 end
-local function curBalOf(bals, id) return (bals and (bals[tostring(id)] or 0)) or 0 end
+local function balReset() S.balCache = {} end
+function curBalOf(bals, id) return (bals and (bals[tostring(id)] or 0)) or 0 end
 function pricesText(e)
   local t = {}
   for _, pr in ipairs(C.prices(e)) do t[#t + 1] = L.fmt(pr.price) .. " " .. C.curShort(cfg, pr.cur) end
   return table.concat(t, " / ")
 end
 -- выбор валюты кнопками (для владельца). Возвращает id валюты или nil.
-local function pickCurrency(who, title, watch)
+function pickCurrency(who, title, watch)
   local list = cfg.currencies or {}
   if #list <= 1 then return list[1] and list[1].id or "1" end
   ui:clear(title, who)
@@ -1254,7 +1339,7 @@ local function pickCurrency(who, title, watch)
   if id and id:sub(1, 2) == "c:" then return id:sub(3) end
   return nil
 end
-local function result(nick, r) say(nick, r.ok and "ГОТОВО" or "НЕ ПОЛУЧИЛОСЬ", r.msg, r.ok and COL.ok or COL.bad, 10, true) end
+local function result(nick, r) balReset(); say(nick, r.ok and "ГОТОВО" or "НЕ ПОЛУЧИЛОСЬ", r.msg, r.ok and COL.ok or COL.bad, 10, true) end
 -- выбор валюты оплаты покупки: активны только валюты, где хватает баланса
 local function choosePayCurrency(nick, e, packs, bals)
   local prices = C.prices(e)
@@ -1624,18 +1709,127 @@ local function detectDirs(owner)
     end
   end
 end
-local function codeInput(owner)
+-- ввод кода сети: строка из 12 цифр (ноль в начале можно). Таймера нет. ПОДТВЕРДИТЬ / СТЕРЕТЬ / ОТМЕНА.
+local function codeInput(owner, def)
+  local v, hint, hintCol = tostring(def or ""):gsub("%D", ""):sub(1, 12), nil, nil
+  local function draw()
+    ui:clear("Код сети", owner)
+    local kx = ui.w - 3 * ((ui.small and 5 or 7) + 1)
+    ui:para(2, 3, kx - 4, "Введите код сети: 12 цифр. Он показан на главном ПК: ⚙ МЕНЮ ВЛАДЕЛЬЦА → ПК СЕТИ.\n\n" ..
+      "Время НЕ ограничено — набирайте спокойно. Цифры — кнопками справа или на клавиатуре. Код может начинаться с нуля.\n\n" ..
+      "< или СТЕРЕТЬ — убрать последнюю цифру, C — стереть всё.\nКогда код набран — нажмите ПОДТВЕРДИТЬ.", COL.text, ui.h - 12)
+    ui:text(2, ui.h - 7, "Набрано: " .. (v == "" and "—" or codeGroups(v)) .. "   (" .. #v .. " из 12)", #v == 12 and COL.grn or COL.yel)
+    if hint then ui:para(2, ui.h - 5, kx - 4, hint, hintCol or COL.bad, 2) end
+    ui:keypad(codeGroups(v), kx)
+    ui:bar({ { "ok", "ПОДТВЕРДИТЬ", #v == 12 and COL.ok or COL.btn2 }, { "bsp", "СТЕРЕТЬ", COL.warn }, { "back", "ОТМЕНА", COL.bad } })
+  end
+  draw()
   while true do
-    local n = inputNumber(owner, false, { title = "Код сети", lines = "Введите код сети (12 цифр). Он показан на главном ПК: ⚙ → ПК СЕТИ.", hard = 999999999999, min = 100000000000 })
-    if not n then return nil end
-    return string.format("%012d", n)
+    local kind, a, b = waitEvent(owner, math.huge, false)
+    local id
+    if kind == "touch" then id = ui:hit(a, b)
+    elseif kind == "key" then
+      if a == 13 then id = "ok"
+      elseif a == 27 then id = "back"
+      elseif a == 8 or a == 127 or b == 14 then id = "bsp"
+      elseif type(a) == "number" and a >= 48 and a <= 57 then id = "k" .. string.char(a) end
+    elseif kind == "clip" then
+      v = tostring(a or ""):gsub("%D", ""):sub(1, 12); hint = nil; draw()
+    end
+    if id == "back" then return nil
+    elseif id == "ok" then
+      if #v == 12 then return v end
+      hint = "Нужно ровно 12 цифр, сейчас " .. #v .. "."; hintCol = COL.bad; draw()
+    elseif id == "bsp" or id == "k<" then v = v:sub(1, -2); hint = nil; draw()
+    elseif id == "kC" then v = ""; hint = nil; draw()
+    elseif id and id:match("^k%d$") then
+      if #v < 12 then v = v .. id:sub(2); hint = nil
+      else hint = "Уже 12 цифр. Нажмите ПОДТВЕРДИТЬ или СТЕРЕТЬ."; hintCol = COL.warn end
+      draw()
+    end
   end
 end
-local function setup()
-  attach()
+-- настройки с главного ПК во временную таблицу (ничего не сохраняет)
+local function fetchCfg(n, mainAddr)
+  local r = n:request(mainAddr, "getcfg", { i = 1 }, 3, 2)
+  if not r or not r.ok then return nil end
+  local parts = { r.data }
+  for i = 2, L.int(r.n, 1, 200) or 1 do
+    local p = n:request(mainAddr, "getcfg", { i = i }, 3, 2)
+    if not p or not p.ok or p.ver ~= r.ver then return nil end
+    parts[i] = p.data
+  end
+  local new = L.unser(table.concat(parts))
+  if type(new) ~= "table" or type(new.goods) ~= "table" then return nil end
+  return new
+end
+-- экран с вопросом без таймера. Возвращает id кнопки.
+local function askForever(who, title, text, color, buttons)
+  ui:clear(title, who)
+  ui:para(3, 3, ui.w - 6, text, color or COL.text, ui.h - 7)
+  ui:bar(buttons)
+  while true do
+    local id = pick(who, math.huge)
+    if id then return id end
+  end
+end
+-- рукопожатие с главным ПК. Возвращает адрес главного или nil.
+local function handshake(owner, port, secret, role)
+  local tnet = N.new({ modem = modem, port = port, secret = secret, pull = rawPull, peers = function() return true end, statePath = DIR .. "net.db" })
+  local helloRole = (role == "log" and "log") or (pim and "terminal") or "admin"
+  local helloName = (helloRole == "log" and "лог " or (pim and "касса " or "админ ")) .. modem.address:sub(1, 4)
+  ui:clear("Подключение к главному ПК", owner)
+  ui:center(8, "Связываюсь с главным ПК…", COL.yel)
+  local ids, mainAddr = {}, nil
+  local t0 = computer.uptime()
+  local nextHello = t0
+  while computer.uptime() - t0 < 6 and not mainAddr do
+    if computer.uptime() >= nextHello then
+      local id = tnet:broadcast("hello", { role = helloRole, name = helloName })
+      if id then ids[id] = true end
+      nextHello = computer.uptime() + 2
+    end
+    local ev = table.pack(rawPull(0.5))
+    if ev[1] == "modem_message" then
+      local m = tnet:accept(ev)
+      if m and m.t == "hello_r" and ids[m.re] and type(m.b) == "table" and m.b.ok then mainAddr = m.from end
+    end
+    -- касания и клавиши во время ожидания НЕ копим: иначе они нажмут кнопки на следующем экране
+  end
+  local rcfg = mainAddr and fetchCfg(tnet, mainAddr)
+  pcall(function() tnet:saveState() end)
+  tnet:close()
+  return mainAddr, rcfg
+end
+local function knownOwners()
+  local list = {}
+  for _, o in ipairs((cfg and cfg.owners) or {}) do list[#list + 1] = o end
+  if lc and type(lc.owner) == "string" then list[#list + 1] = lc.owner end
+  return list
+end
+-- мастер. Возвращает true или false, "что не так". local.cfg и lc меняются ТОЛЬКО в конце, после успеха.
+-- allowed: если задан список ников — мастер может пройти только они (аварийный перезапуск мастера на кассе).
+local function setupSteps(allowed)
   ui:clear("МАСТЕР НАСТРОЙКИ ПК-ШОПА")
-  ui:para(3, 4, ui.w - 6, "Здравствуйте! Сейчас настроим магазин за несколько касаний.\n\nКоснитесь экрана. ВНИМАНИЕ: кто коснётся сейчас, тот станет ВЛАДЕЛЬЦЕМ магазина.", COL.yel)
-  local _, _, owner = waitTouch(nil, 1e9)
+  local owner
+  if allowed and #allowed > 0 then
+    ui:para(3, 4, ui.w - 6, "Мастер настройки. Пройти его может только владелец: " .. table.concat(allowed, ", ") .. ".\n\nКоснитесь экрана.", COL.yel)
+    while not owner do
+      local _, _, who = waitTouch(nil, math.huge)
+      local okw = false
+      for _, a in ipairs(allowed) do if sameNick(a, who) then okw = true end end
+      if okw then owner = who
+      else
+        ui:clear("МАСТЕР НАСТРОЙКИ ПК-ШОПА")
+        ui:para(3, 4, ui.w - 6, "Вы (" .. tostring(who) .. ") не владелец. Мастер может пройти только: " .. table.concat(allowed, ", ") .. ".\n\nВладелец: коснитесь экрана.", COL.bad)
+      end
+    end
+  else
+    ui:para(3, 4, ui.w - 6, "Здравствуйте! Сейчас настроим магазин за несколько касаний. Время на каждый шаг не ограничено.\n\nКоснитесь экрана. ВНИМАНИЕ: кто коснётся сейчас, тот станет ВЛАДЕЛЬЦЕМ магазина.", COL.yel)
+    local _
+    _, _, owner = waitTouch(nil, math.huge)
+  end
+  if type(owner) ~= "string" or owner == "" then return false, "Не удалось узнать ник того, кто коснулся экрана." end
   -- дискета с готовыми настройками?
   local fl = floppies()[1]
   local imp = fl and L.unser(fread(fl, EXPORT) or "")
@@ -1648,76 +1842,114 @@ local function setup()
   ui:para(2, 13, ui.w - 3, "ГЛАВНЫЙ — один на магазин: хранит балансы и цены. Если ПК всего один — выбирайте ГЛАВНЫЙ.\nЕЩЁ ОДИН — вторая касса (с PIM) или админ-экран без PIM.\nЛОГ-ПК — только журнал, без торговли. Кроме главного нужна сетевая карта и кабель через ретранслятор." ..
     (imp and "\n\nНайдена дискета с настройками — данные возьмём с неё." or ""), COL.dim)
   ui:bar({ { "quit", "ВЫЙТИ", COL.bad } })
-  local role = pick(owner, 600)
-  if role ~= "main" and role ~= "terminal" and role ~= "log" then return false end
+  local role
+  repeat role = pick(owner, math.huge) until role
+  if role ~= "main" and role ~= "terminal" and role ~= "log" then return false, "Настройка отменена." end
+  if lc and lc.role == "main" and role ~= "main" then
+    local a = askForever(owner, "Этот ПК был ГЛАВНЫМ", "Сейчас этот ПК — ГЛАВНЫЙ: на нём балансы игроков и товары.\nЕсли сделать его кассой, он перестанет быть банком (файлы bank.* останутся на диске, но использоваться не будут).\n\nТочно продолжить?", COL.bad,
+      { { "yes", "ДА, ПРОДОЛЖИТЬ", COL.warn }, { "no", "НЕТ", COL.ok } })
+    if a ~= "yes" then return false, "Настройка отменена: ПК остался главным." end
+  end
 
-  local newlc = { role = role, port = 4711 }
+  local newlc = { role = role, port = 4711, owner = owner }
+  if lc then newlc.hud = lc.hud; newlc.logDir = lc.logDir end
+  local ncfg = cfg
   if role == "main" then
-    cfg = L.load(CFG_PATH, nil) or C.default()
-    if imp and imp.cfg then C.apply(cfg, { op = "import", cfg = imp.cfg }) end
-    C.apply(cfg, { op = "owner_add", nick = owner })
-    newlc.secret = (imp and imp.net and imp.net.secret) or (lc and lc.secret) or string.format("%06d%06d", math.random(0, 999999), math.random(0, 999999))
+    ncfg = L.load(CFG_PATH, nil) or C.default()
+    C.migrate(ncfg)
+    if imp and imp.cfg then C.apply(ncfg, { op = "import", cfg = imp.cfg }) end
+    C.apply(ncfg, { op = "owner_add", nick = owner })
+    newlc.secret = (imp and imp.net and imp.net.secret) or (lc and lc.role == "main" and lc.secret) or string.format("%06d%06d", math.random(0, 999999), math.random(0, 999999))
+    newlc.secret = tostring(newlc.secret)
   else
-    if not modem then say(owner, "Нужна сетевая карта", "Вставьте сетевую карту (Network Card) и соедините этот ПК кабелем с главным. Потом запустите shop setup ещё раз.", COL.bad, 60); return false end
-    newlc.secret = (imp and imp.net and imp.net.secret) or codeInput(owner)
-    if not newlc.secret then return false end
+    attach()
+    while not modem do
+      local a = askForever(owner, "Нужна сетевая карта", "Вставьте сетевую карту (Network Card) в этот ПК и соедините его кабелем с главным (через ретранслятор).\nПотом нажмите ПОВТОРИТЬ.", COL.bad,
+        { { "retry", "ПОВТОРИТЬ", COL.ok }, { "quit", "ВЫЙТИ", COL.bad } })
+      if a ~= "retry" then return false, "Нет сетевой карты." end
+      attach()
+    end
     newlc.port = (imp and imp.net and L.int(imp.net.port, 1, 65535)) or 4711
-    lc = newlc
-    while true do
-      ui:clear("Подключение к главному ПК", owner)
-      ui:para(3, 4, ui.w - 6, "На ГЛАВНОМ ПК: ⚙ МЕНЮ ВЛАДЕЛЬЦА → ПК СЕТИ → ДОБАВИТЬ ПК.\nПотом здесь нажмите ПОДКЛЮЧИТЬ.")
-      ui:bar({ { "go", "ПОДКЛЮЧИТЬ", COL.ok }, { "quit", "ОТМЕНА", COL.bad } })
-      if pick(owner, 600) ~= "go" then return false end
-      local tnet = N.new({ modem = modem, port = newlc.port, secret = newlc.secret, pull = rawPull, peers = function() return true end, statePath = DIR .. "net.db" })
-      local helloRole = (role == "log" and "log") or (pim and "terminal") or "admin"
-      local helloName = (helloRole == "log" and "лог " or (pim and "касса " or "админ ")) .. modem.address:sub(1, 4)
-      local id = tnet:broadcast("hello", { role = helloRole, name = helloName })
-      local deadline = computer.uptime() + 5
-      local mainAddr
-      while computer.uptime() < deadline and not mainAddr do
-        local ev = table.pack(rawPull(deadline - computer.uptime()))
-        if ev[1] == "modem_message" then
-          local m = tnet:accept(ev)
-          if m and m.t == "hello_r" and m.re == id and type(m.b) == "table" and m.b.ok then mainAddr = m.from end
-        elseif ev[1] and ev[1] ~= "interrupted" then evHold[#evHold + 1] = ev end
+    local code = imp and imp.net and imp.net.secret and tostring(imp.net.secret)
+    local rcfg
+    while not newlc.main do
+      if not code then
+        code = codeInput(owner)
+        if not code then return false, "Ввод кода сети отменён." end
       end
-      tnet:close()
-      if mainAddr then newlc.main = mainAddr; break end
-      say(owner, "Нет ответа", "Главный ПК не ответил. Проверьте: кабель/ретранслятор, код сети, нажата ли «ДОБАВИТЬ ПК» на главном (действует 3 минуты).", COL.bad, 30)
+      local a = askForever(owner, "Подключение к главному ПК", "Код сети: " .. codeGroups(code) .. "\n\n1) На ГЛАВНОМ ПК: ⚙ МЕНЮ ВЛАДЕЛЬЦА → ПК СЕТИ → ДОБАВИТЬ ПК.\n2) Потом здесь нажмите ПОДКЛЮЧИТЬ.\n\nВремя не ограничено: окно на главном ПК ждёт, пока вы не подключитесь.", COL.text,
+        { { "go", "ПОДКЛЮЧИТЬ", COL.ok }, { "code", "ДРУГОЙ КОД", COL.sel }, { "quit", "ОТМЕНА", COL.bad } })
+      if a == "quit" then return false, "Подключение отменено." end
+      if a == "code" then code = nil
+      else
+        local mainAddr
+        mainAddr, rcfg = handshake(owner, newlc.port, code, role)
+        if mainAddr then newlc.main = mainAddr; newlc.secret = code
+        else
+          local b = askForever(owner, "Нет ответа", "Главный ПК не ответил.\n\nПроверьте:\n• на главном открыто окно ДОБАВИТЬ ПК (⚙ → ПК СЕТИ);\n• код сети: " .. codeGroups(code) .. ";\n• кабель и ретранслятор, сетевая карта в этом ПК.", COL.bad,
+            { { "retry", "ПОВТОРИТЬ", COL.ok }, { "code", "ДРУГОЙ КОД", COL.sel }, { "quit", "ВЫЙТИ", COL.bad } })
+          if b == "quit" then return false, "Главный ПК не ответил." end
+          if b == "code" then code = nil end
+        end
+      end
+    end
+    if not rcfg then
+      askForever(owner, "Подключено", "ПК подключён к главному, но настройки пока не получены. Касса получит их сама через минуту.", COL.warn, { { "ok", "ДАЛЬШЕ", COL.ok } })
+    elseif not C.isOwner(rcfg, owner) then
+      local a = askForever(owner, "Вы не владелец на главном ПК", "Подключено. Но на главном ПК вы (" .. owner .. ") не в списке владельцев: меню владельца здесь не откроется.\n\nДобавьте себя на ГЛАВНОМ ПК: ⚙ → НАСТРОЙКИ → + ВЛАДЕЛЕЦ.\nАварийное меню этого ПК (выход, перенастройка) вам доступно: правый верхний угол экрана.", COL.warn,
+        { { "ok", "ДАЛЬШЕ", COL.ok }, { "quit", "ВЫЙТИ", COL.bad } })
+      if a ~= "ok" then return false, "Настройка отменена." end
     end
   end
   if pim and me and role ~= "log" then
-    local dME, dPIM, s = detectDirs(owner)
+    local dME, dPIM = detectDirs(owner)
     if dME then newlc.dirME, newlc.dirPIM = dME, dPIM end
   end
   if role == "main" then
-    C.migrate(cfg)
-    local c1 = C.cur(cfg, "1")
+    local c1 = C.cur(ncfg, "1")
     if c1 and not c1.fp then
       ui:clear("Предмет для валюты «Эмы»", owner)
       ui:para(3, 3, ui.w - 6, "Выберите из списка МЭ предмет, который покупатели будут вносить как эмы (обычно «Деньги»). Можно пропустить и выбрать позже: ⚙ → ВАЛЮТЫ.")
       ui:bar({ { "pick", "ВЫБРАТЬ ИЗ МЭ", COL.ok }, { "skip", "ПОЗЖЕ", COL.btn2 } })
-      if pick(owner, 120) == "pick" then
+      local p
+      repeat p = pick(owner, math.huge) until p
+      if p == "pick" then
         local it = pickME(owner, "Выберите предмет", { confirm = true, sort = "qty", confirmTitle = "Этот предмет — эмы?" })
-        if it then C.apply(cfg, { op = "cur_set", id = "1", fp = { id = it.id, dmg = it.dmg, nbt = it.nbt, label = it.label } }) end
+        if it then C.apply(ncfg, { op = "cur_set", id = "1", fp = { id = it.id, dmg = it.dmg, nbt = it.nbt, label = it.label } }) end
       end
     end
   end
+  -- только теперь сохраняем: всё прошло успешно
+  local okS, errS = L.save(LC_PATH, newlc)
+  if not okS then return false, "Не удалось записать " .. LC_PATH .. ": " .. tostring(errS) end
+  if role == "main" then
+    local okC, errC = L.save(CFG_PATH, ncfg)
+    if not okC then return false, "Не удалось записать " .. CFG_PATH .. ": " .. tostring(errC) end
+    cfg = ncfg
+  end
   lc = newlc
-  L.save(LC_PATH, lc)
-  if role == "main" then L.save(CFG_PATH, cfg) end
   -- автозапуск
-  ui:clear("Автозапуск", owner)
-  ui:para(3, 4, ui.w - 6, "Запускать магазин сам после перезагрузки ПК? (рекомендуется)")
-  ui:bar({ { "yes", "ДА", COL.ok }, { "no", "НЕТ", COL.btn2 } })
-  if pick(owner, 120) == "yes" then
+  local a = askForever(owner, "Автозапуск", "Запускать магазин сам после перезагрузки ПК? (рекомендуется)", COL.text, { { "yes", "ДА", COL.ok }, { "no", "НЕТ", COL.btn2 } })
+  if a == "yes" then
     local line = "cd " .. DIR .. " && shop"
     local f = io.open("/home/.shrc", "r"); local cur = f and f:read("*a") or ""; if f then f:close() end
     if not cur:find(line, 1, true) then local g = io.open("/home/.shrc", "a"); if g then g:write(line .. "\n"); g:close() end end
   end
   L.log("НАСТРОЙКА завершена: роль", role, "владелец", owner)
-  say(owner, "Готово!", role == "main" and "Магазин настроен. Дальше: ⚙ МЕНЮ ВЛАДЕЛЬЦА → ТОВАРЫ → + ДОБАВИТЬ.\n(Меню владельца открывается кнопкой ⚙ на экране, когда вы стоите на PIM, или касанием экрана, когда PIM нет.)" or "ПК подключён к главному. Товары и цены придут с главного ПК автоматически.", COL.ok, 30)
+  askForever(owner, "Готово!", role == "main" and "Магазин настроен. Дальше: ⚙ МЕНЮ ВЛАДЕЛЬЦА → ТОВАРЫ → + ДОБАВИТЬ.\n(Меню владельца открывается кнопкой ⚙ на экране, когда вы стоите на PIM, или касанием экрана, когда PIM нет.)" or "ПК подключён к главному. Товары и цены придут с главного ПК автоматически.", COL.ok, { { "ok", "ПОНЯТНО", COL.btn } })
   return true
+end
+local function setup(allowed)
+  attach()
+  S.noTimeout = true
+  local okRun, res, why = pcall(setupSteps, allowed)
+  S.noTimeout = false
+  if not okRun then
+    if isQuit(res) then error(res, 0) end
+    L.log("ОШИБКА мастера:", res)
+    return false, "Ошибка в мастере: " .. tostring(res)
+  end
+  return res, why
 end
 
 ---------------------------------------------------------------- запуск
@@ -1800,7 +2032,7 @@ local function idle()
     ui:center(10, "Владелец: коснитесь экрана, чтобы открыть меню.")
   end
   if not me and trade then ui:center(18, "Нет МЭ-интерфейса! Запустите shop_test", COL.bad) end
-  ui:text(2, ui.h - 1, "ПК-шоп v" .. L.VERSION .. (net and ("  сеть: " .. (lc.role == "main" and ("ПК " .. nodeCount()) or "подключён")) or "") .. "   выход: ⚙ → НАСТРОЙКИ → ВЫЙТИ В OpenOS", COL.dim)
+  ui:text(2, ui.h - 1, "ПК-шоп v" .. L.VERSION .. (net and ("  сеть: " .. (lc.role == "main" and ("ПК " .. nodeCount()) or "подключён")) or "") .. "   выход: ⚙ → НАСТРОЙКИ → ВЫЙТИ В OpenOS (аварийно: правый верхний угол)", COL.dim)
 end
 
 
@@ -1988,6 +2220,36 @@ function S.logMenu(who)
   end
 end
 
+-- «свой» владелец этого ПК: владелец по настройкам главного или тот, кто проходил мастер на этом ПК
+local function isLocalOwner(who)
+  if not who then return false end
+  if C.isOwner(cfg, who) then return true end
+  return lc and type(lc.owner) == "string" and sameNick(lc.owner, who) or false
+end
+-- аварийное меню (правый верхний угол экрана): выход в OpenOS или мастер заново. Только владелец.
+local function emergencyMenu(who)
+  ui:clear("АВАРИЙНОЕ МЕНЮ", who)
+  ui:para(3, 3, ui.w - 6, "Только для владельца.\n\nВЫЙТИ В OpenOS — остановить магазин (запустить снова: shop).\nПЕРЕНАСТРОИТЬ — пройти мастер заново (товары и балансы не трогаются).", COL.yel)
+  ui:bar({ { "exit", "ВЫЙТИ В OpenOS", COL.bad }, { "setup", "ПЕРЕНАСТРОИТЬ", COL.warn }, { "back", "ОТМЕНА", COL.btn } })
+  local id = pick(who, 60)
+  if id ~= "exit" and id ~= "setup" then return end
+  ui:clear("Точно?", who)
+  ui:para(3, 4, ui.w - 6, id == "exit" and "Остановить магазин и выйти в OpenOS?" or "Остановить магазин и пройти мастер настройки заново?", COL.warn)
+  ui:bar({ { "yes", "ДА", COL.bad }, { "no", "НЕТ", COL.ok } })
+  if pick(who, 30) ~= "yes" then return end
+  L.log("АВАРИЙНОЕ МЕНЮ:", who, id)
+  if id == "exit" then error("выход", 0) else error("перенастройка", 0) end
+end
+-- касание не владельцем: короткая подсказка вместо тишины
+local function touchHint(who)
+  local lines = {}
+  local noLink = lc.role ~= "main" and (S.linkOk == false or #(cfg.owners or {}) == 0)
+  if trade and lc.role ~= "log" then lines[#lines + 1] = "Чтобы открыть меню магазина, встаньте на плиту PIM перед экраном." end
+  lines[#lines + 1] = "Меню владельца — только для владельца" .. (who and (". Вы: " .. tostring(who)) or "") .. "."
+  if noLink then lines[#lines + 1] = "Нет связи с главным ПК: список владельцев не получен. Проверьте кабель, ретранслятор и главный ПК." end
+  if isLocalOwner(who) then lines[#lines + 1] = "Вы настраивали этот ПК: аварийное меню — коснитесь правого верхнего угла экрана." end
+  say(nil, "Подсказка", table.concat(lines, "\n\n"), noLink and COL.warn or COL.text, 5)
+end
 local function mainLoop()
   local lastWho
   idle()
@@ -1998,7 +2260,7 @@ local function mainLoop()
       saverStop()
       local ok, err = pcall(session, nick)
       if not ok then
-        if err == "выход" then error(err, 0) end
+        if isQuit(err) then error(err, 0) end
         if err ~= "left" then L.log("ОШИБКА сеанса:", err) end
       end
       idle()
@@ -2011,12 +2273,20 @@ local function mainLoop()
         -- главный цикл сразу увидит trade:who() на следующей итерации
       elseif kind == "touch" then
         local who = c
-        if C.isOwner(cfg, who) and not (trade and trade:who()) then
+        local busy = trade and trade:who()
+        local corner = a and b and a >= ui.w - 3 and b <= 2
+        if busy then
+          -- на PIM кто-то стоит: главный цикл сам откроет сеанс
+        elseif corner and isLocalOwner(who) then
+          saverStop(); emergencyMenu(who); idle()
+        elseif C.isOwner(cfg, who) then
           saverStop()
           local fn = (lc.role == "log") and S.logMenu or adminMenu
           local ok, err = pcall(fn, who)
-          if not ok then if err == "выход" then error(err, 0) end if err ~= "left" then L.log("ОШИБКА меню:", err) end end
+          if not ok then if isQuit(err) then error(err, 0) end if err ~= "left" then L.log("ОШИБКА меню:", err) end end
           idle()
+        else
+          saverStop(); touchHint(who); idle()
         end
       end
     end
@@ -2060,13 +2330,47 @@ function S.hudTick()
   Hud.update(hudSt, lc.hud, cfg.owners, data)
 end
 
+-- local.cfg полный? Касса/лог без адреса главного или без кода — «мёртвая», нужен мастер
+local function lcComplete(l)
+  if type(l) ~= "table" then return false end
+  local sec = l.secret ~= nil and tostring(l.secret) or ""
+  if l.role == "main" then return sec ~= "" end
+  if l.role == "terminal" or l.role == "log" then return sec ~= "" and type(l.main) == "string" and l.main ~= "" end
+  return false
+end
 local function start()
   attach()
   local gpu = comp("gpu")
   if not gpu then io.stderr:write("Нужна видеокарта и экран\n"); return end
   ui = U.new(gpu)
-  if args[1] == "setup" or not lc or not lc.role then
-    if not setup() then ui:clear(""); return "выход" end
+  if args[1] == "setup" or not lcComplete(lc) then
+    -- ручной «shop setup» из оболочки — мастер для любого; авто-перезапуск мастера — только для известных владельцев
+    local allowed = nil
+    if args[1] ~= "setup" or S.restrictSetup then
+      if lc and lc.role and not lcComplete(lc) then L.log("НАСТРОЙКА: local.cfg неполный (роль " .. tostring(lc.role) .. ") — запускаю мастер") end
+      local ko = knownOwners()
+      if #ko > 0 then allowed = ko end
+    end
+    while true do
+      local ok, why = setup(allowed)
+      if ok then break end
+      -- молча не выходим никогда
+      local a = askForever(nil, "Настройка не завершена", (why or "Настройка отменена.") ..
+        "\n\nСтарые настройки этого ПК не изменены.\n\nПОВТОРИТЬ — пройти мастер заново.\nВЫЙТИ — выйти в OpenOS (потом можно набрать: shop setup).", COL.warn,
+        { { "retry", "ПОВТОРИТЬ", COL.ok }, { "quit", "ВЫЙТИ", COL.bad } })
+      if a == "quit" then
+        -- если владельцы известны — выйти может только владелец (покупатель не должен попасть в оболочку)
+        local ko = allowed
+        local okq = not ko
+        if ko then
+          ui:clear("Выход", nil); ui:para(3, 4, ui.w - 6, "Выйти может только владелец: " .. table.concat(ko, ", ") .. ". Коснитесь экрана.", COL.yel)
+          local _, _, who = waitTouch(nil, 30)
+          for _, o in ipairs(ko) do if sameNick(o, who) then okq = true end end
+        end
+        if okq then ui:clear(""); return "выход" end
+      end
+    end
+    args[1] = nil; S.restrictSetup = nil
   end
   lc = L.load(LC_PATH, nil) or lc
   if lc.role == "main" then cfg = L.load(CFG_PATH, nil) or cfg; C.migrate(cfg) end
@@ -2094,8 +2398,8 @@ local function start()
     local peers
     if lc.role == "main" then peers = function(from, t) return t == "hello" or cfg.nodes[from] ~= nil end
     else peers = function(from) return from == lc.main end end
-    net = N.new({ modem = modem, port = lc.port or 4711, secret = lc.secret, peers = peers, pull = rawPull, statePath = DIR .. "net.db",
-      onDrop = function(from, why) if slog then slog:authFail(from, why) end end })
+    net = N.new({ modem = modem, port = lc.port or 4711, secret = tostring(lc.secret), peers = peers, pull = rawPull, statePath = DIR .. "net.db",
+      onDrop = function(from, why) if slog then slog:authFail(from, why) end end, onEvent = stampEv })
   elseif lc.role ~= "main" then warn[#warn + 1] = "Нет сетевой карты — этот ПК не может связаться с главным." end
   if lc.role ~= "main" then syncCfg() end
   if trade then
@@ -2126,7 +2430,7 @@ end
 if _G.SHOP_NORESTART == true then
   local ok, err = bootOnce()
   if ui then pcall(function() ui.gpu.setBackground(0x000000); ui.gpu.setForeground(0xFFFFFF); ui.gpu.fill(1, 1, ui.w, ui.h, " ") end) end
-  if not ok and err ~= "выход" and err ~= "left" then
+  if not ok and not isQuit(err) and err ~= "left" then
     L.log("АВАРИЯ:", err)
     io.stderr:write("Ошибка шопа: " .. tostring(err) .. "\nПодробности в " .. L.logPath .. "\n")
   end
@@ -2135,13 +2439,27 @@ else
   while true do
     net, bank, trade, slog, hudSt = nil, nil, nil, nil, nil
     local ok, err = bootOnce()
-    if ok or err == "выход" then
+    if ok or err == "выход" or err == "interrupted" then
+      -- «interrupted» сюда доходит только от владельца (Ctrl+Alt+C в его меню); покупатель так выйти не может
+      if err == "interrupted" then pcall(L.log, "ВЫХОД: Ctrl+Alt+C владельца") end
       if ui then pcall(function() ui.gpu.setBackground(0x000000); ui.gpu.setForeground(0xFFFFFF); ui.gpu.fill(1, 1, ui.w, ui.h, " ") end) end
+      pcall(print, "ПК-шоп остановлен. Запуск: shop    Настройка: shop setup")
       break
     end
-    L.log("АВАРИЯ:", err, "перезапуск через", backoff, "с")
-    local t0 = computer.uptime()
-    while computer.uptime() - t0 < backoff do rawPull(0.5) end
-    backoff = math.min(30, backoff * 2)
+    if err == "перенастройка" then
+      args[1] = "setup"; S.restrictSetup = true; backoff = 2
+    else
+      pcall(L.log, "АВАРИЯ:", err, "перезапуск через", backoff, "с")
+      -- пауза перед перезапуском — тоже под защитой (ошибка здесь не должна убить цикл)
+      pcall(function()
+        if ui then
+          ui:clear("Ошибка — перезапуск")
+          ui:para(3, 4, ui.w - 6, "Программа магазина упала и сейчас перезапустится сама (через " .. backoff .. " с).\n\nОшибка: " .. tostring(err) .. "\n\nПодробности: " .. tostring(L.logPath), COL.warn)
+        end
+        local t0 = computer.uptime()
+        while computer.uptime() - t0 < backoff do rawPull(0.5) end
+      end)
+      backoff = math.min(30, backoff * 2)
+    end
   end
 end

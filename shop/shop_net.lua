@@ -8,7 +8,7 @@ N.PROTO = "OCSHOP1"
 -- o: { modem=proxy, port=number, secret=string, peers=function(addr)->bool, statePath=string, pull=function(timeout)->event... }
 function N.new(o)
   local self = setmetatable({ modem = o.modem, port = o.port or 4711, secret = o.secret or "", peers = o.peers,
-    statePath = o.statePath or (L.DIR .. "net.db"), pull = o.pull, pending = {}, rate = {}, dropped = 0, onDrop = o.onDrop }, N)
+    statePath = o.statePath or (L.DIR .. "net.db"), pull = o.pull, pending = {}, rate = {}, dropped = 0, onDrop = o.onDrop, onEvent = o.onEvent }, N)
   self.addr = self.modem.address
   local st = L.load(self.statePath, {}) or {}
   self.seq = (L.int(st.seq, 0) or 0) + 1000       -- после перезагрузки номер всегда больше прежнего
@@ -89,8 +89,10 @@ function N:request(to, t, body, timeout, tries)
           if m.re and ids[m.re] and m.from == to then return m.b end
           if not m.re then self.pending[#self.pending + 1] = m end   -- чужой запрос — обработаем позже
         end
-      elseif ev[1] ~= nil then
-        if #self.pending < 50 and ev[1] ~= "touch" then self.pending[#self.pending + 1] = { ev = ev } end
+      elseif ev[1] ~= nil and ev[1] ~= "key_up" then
+        -- касания и клавиши, пока ждём ответ, не теряем: отдадим программе после ответа
+        if self.onEvent then pcall(self.onEvent, ev) end
+        if #self.pending < 100 then self.pending[#self.pending + 1] = { ev = ev } end
       end
     end
   end
