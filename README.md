@@ -111,6 +111,8 @@ crops
 
 **Два робота на одном поле** (отдельная версия, старая не меняется): робот 1 «СЕМЕНА» + робот 2 «ПОМОЩНИК» (палки, Weed-EX, сорняки). Установка: `/tmp/i.lua seed` и `/tmp/i.lua weed` после `wget -f https://raw.githubusercontent.com/1000minus7deadinside/oc-mcskill/main/install_ic2crops_duo.lua /tmp/i.lua`. Схема и что куда ставить — [ic2crops_duo/guides/GUIDE.md](ic2crops_duo/guides/GUIDE.md).
 
+**Робот MAX: гены 31 / 31 / 1 на поле 3×3** (отдельная версия): берёт любые 1–5 семян выбранной культуры и сам выводит до Gr 31 / Ga 31 / Re 0–1. Установка: `wget -f https://raw.githubusercontent.com/1000minus7deadinside/oc-mcskill/main/install_ic2crops_max.lua /tmp/i.lua && /tmp/i.lua`, потом `max sethome`, `max test`, `max`. Схема — [ic2crops_max/guides/GUIDE.md](ic2crops_max/guides/GUIDE.md).
+
 ---
 
 ## 5. ПК-шоп на варпе (PIM + МЭ) — стационарный ПК
@@ -155,12 +157,14 @@ install_gendustry.lua    — установщик пчёл (ПК)
 install_ae2.lua          — установщик монитора МЭ (ПК)
 install_ic2crops.lua     — установщик робота для семян IC2
 install_ic2crops_duo.lua — установщик ДВУХ роботов для семян IC2 (СЕМЕНА + ПОМОЩНИК)
+install_ic2crops_max.lua — установщик робота MAX (поле 3×3, гены 31/31/1)
 install_shop.lua         — установщик ПК-шопа (ПК)
 botany/                  — Lua и гайды по цветам
 gendustry/               — Lua и гайды по пчёлам
 ae2/                     — Lua и гайд по монитору МЭ
 ic2crops/                — Lua и гайд по роботу для семян IC2
 ic2crops_duo/            — два робота на одном поле IC2 (отдельная версия, гайд со схемой)
+ic2crops_max/            — робот MAX: 3×3, вывод генов до 31/31/1 (гайд со схемой)
 shop/                    — Lua и гайд по ПК-шопу
 ```
 
