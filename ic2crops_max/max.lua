@@ -420,7 +420,15 @@ local function crossCell(c, s)
   if s.kind == "air" then r.child = nil; newDouble(c); return end
   if s.kind == "stick" then
     if r.child then L.log("!! Потомок в " .. c.key .. " пропал"); r.child = nil end
-    if not r.dbl then newDouble(c) else care(s) end
+    -- каждый заход ещё раз тыкаем палкой (независимо от r.dbl): геоанализатор не отличает одиночную палку
+    -- от двойной. Одиночная станет двойной; двойная не меняется, палка не тратится.
+    if L.find("stick") then
+      L.placeStick()
+      r.dbl = true
+    elseif not r.dbl then
+      noStick()
+    end
+    care(s)
     return
   end
   if s.kind == "weed" then

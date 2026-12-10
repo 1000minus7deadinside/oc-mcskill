@@ -11,7 +11,7 @@ L.DIR = "/home/max"
 L.STATE = L.DIR .. "/max_state.dat"
 L.LOG = L.DIR .. "/max.log"
 L.POS = L.DIR .. "/max_pos.dat"
-L.VERSION = "1.0"
+L.VERSION = "1.0.1"
 
 local function loadMod(name)
   local fn, err = loadfile(L.DIR .. "/" .. name .. ".lua")
@@ -334,7 +334,9 @@ function L.placeDouble()
   elseif s.kind ~= "stick" then
     return false, "клетка занята: " .. tostring(s.kind)
   end
+  L.sleep(0.1) -- дать серверу поставить/обновить палку (лаг)
   L.placeStick() -- по одиночной палке: станет двойной; по двойной: ничего не происходит
+  L.placeStick() -- повтор на случай, если предыдущий клик потерялся
   return true
 end
 function L.applyItem(kind)
