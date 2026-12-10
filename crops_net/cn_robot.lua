@@ -1,0 +1,1009 @@
+-- cn_robot.lua : «Пульт роботов IC2» — часть РОБОТА (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.0.0
+-- Запуск: crops            — пульт: имя робота, связь с ПК, ждать команды
+--         crops auto       — то же, без вопросов (из /home/.shrc при включении робота)
+--         crops rename     — сменить имя робота
+--         crops autostart on|off — автозапуск пульта при включении робота
+-- Логику фермы НЕ меняет: запускает ту же программу робота (/home/max/max.lua или /home/crops/crops.lua)
+-- командой «run auto», а связь с ПК добавляет снаружи (перехват L.log / L.sleep / L.go / L.saveState).
+-- Нужна беспроводная сетевая карта (Wireless Network Card) в роботе.
+local args = { ... }
+local component = require("component")
+local computer = require("computer")
+local event = require("event")
+local fs = require("filesystem")
+local serialization = require("serialization")
+
+local G = _G
+local realPrint = print
+local DIR = "/home/cnet"
+local CFG_PATH = DIR .. "/robot.cfg"
+local OUT_PATH = DIR .. "/outbox.dat"
+local CRASH_PATH = DIR .. "/crash.log"
+local AUTO_LINE = "/home/cnet/cn_robot.lua auto"
+local OLD_AUTO = { ["/home/max/run.lua"] = true, ["/home/crops/run.lua"] = true, ["crops run"] = true,
+  ["crops run auto"] = true, [AUTO_LINE] = true, ["crops auto"] = true }
+
+local function loadNet()
+  local fn, err = loadfile(DIR .. "/cn_net.lua")
+  if not fn then fn, err = loadfile("cn_net.lua") end
+  if not fn then error("нет cn_net.lua: " .. tostring(err), 0) end
+  return fn()
+end
+local N = loadNet()
+local VERSION = N.VERSION
+
+local PROGS = {
+  max = { main = "/home/max/max.lua", libPath = "/home/max/max_lib.lua", lib = "max_lib.lua", title = "3x3 MAX",
+    cfgName = "max_cfg", size = 3,
+    pos = { supply = { 0, -1 }, input = { 0, 0 }, home = { 0, 1 }, output = { 0, 2 }, trash = { 0, 3 } } },
+  crops = { main = "/home/crops/crops.lua", libPath = "/home/crops/crops_lib.lua", lib = "crops_lib.lua", title = "9x9",
+    cfgName = "crops_cfg", size = 9,
+    pos = { home = { 0, 0 }, supply = { 0, 1 }, output = { 0, 2 }, trash = { 0, 3 }, input = { 0, 4 }, scan = { 0, 5 } } },
+}
+
+---------------------------------------------------------------- файлы
+local function readTable(p)
+  for _, path in ipairs({ p, p .. ".tmp" }) do
+    local f = io.open(path, "r")
+    if f then
+      local s = f:read("*a"); f:close()
+      local ok, t = pcall(serialization.unserialize, s or "")
+      if ok and type(t) == "table" then return t end
+    end
+  end
+  return nil
+end
+local function writeTable(p, t)
+  local s = N.ser(t)
+  if not s then return false end
+  local tmp = p .. ".tmp"
+  local f = io.open(tmp, "w")
+  if not f then return false end
+  f:write(s); f:close()
+  if fs.exists(p) then fs.remove(p) end
+  return fs.rename(tmp, p)
+end
+local function trim(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
+
+---------------------------------------------------------------- настройки робота
+local cfg
+local function saveCfg() pcall(writeTable, CFG_PATH, cfg) end
+local function loadCfg()
+  local c = readTable(CFG_PATH) or {}
+  if type(c.job) ~= "table" then c.job = { running = false } end
+  c.range = tonumber(c.range) or 64
+  if type(c.name) ~= "string" then c.name = nil end
+  return c
+end
+
+local function setAutostart(on)
+  local rc = "/home/.shrc"
+  local lines = {}
+  local h = io.open(rc, "r")
+  if h then
+    for l in h:lines() do if not OLD_AUTO[trim(l)] then lines[#lines + 1] = l end end
+    h:close()
+  end
+  if on then lines[#lines + 1] = AUTO_LINE end
+  h = io.open(rc, "w")
+  if h then h:write(table.concat(lines, "\n") .. (#lines > 0 and "\n" or "")); h:close() end
+end
+
+---------------------------------------------------------------- состояние пульта
+local kind, P            -- "max" | "crops", PROGS[kind]
+local net                -- связь (nil — нет карты)
+local pc = { addr = nil, seen = -1e9 }
+local ctl = { soft = false, now = false, nowFired = false, state = "idle", restartAt = nil, lastErr = nil, note = nil }
+local cur = { L = nil, st = nil, cnt = {}, alerts = {}, warns = {}, screen = nil, last = nil, pcfg = nil }
+local idle = { L = nil, st = nil, at = -1e9 }
+-- справочник культур — тот, что уже загрузила программа робота (L.D), без второй копии в памяти
+local function getD()
+  local L = cur.L or idle.L
+  if L and type(L.D) == "table" then return L.D end
+  return nil
+end
+local recent, recentOrder = {}, {}
+local inLog, suppress = false, false
+local stDirty, lastStSent = true, -1e9
+local redraw = true
+local pumping = false
+local inflight = nil
+
+local function now() return computer.uptime() end
+local function pcOnline() return pc.addr ~= nil and now() - pc.seen < N.ONLINE end
+
+---------------------------------------------------------------- буфер журнала (не доставленные на ПК строки)
+local OB = { ep = nil, nx = 1, h = 1, l = {}, bytes = 0, dr = 0, dirty = false, savedAt = 0 }
+local OB_LIMIT = 48000
+local function newEpoch()
+  local t = N.realNow(DIR) or 0
+  return string.format("%d-%04d-%s", math.floor(t), math.random(0, 9999), tostring(computer.address and computer.address() or "r"):sub(1, 4))
+end
+function OB.load()
+  local t = readTable(OUT_PATH)
+  if t and type(t.ep) == "string" and type(t.l) == "table" then
+    OB.ep = t.ep
+    OB.nx = math.floor(tonumber(t.nx) or 1) + 1000   -- после выключения номера точно новые
+    OB.dr = tonumber(t.dr) or 0
+    for _, e in ipairs(t.l) do
+      if type(e) == "table" and tonumber(e.s) and type(e.m) == "string" then
+        OB.l[#OB.l + 1] = { s = tonumber(e.s), t = tonumber(e.t), m = e.m }
+        OB.bytes = OB.bytes + #e.m + 24
+      end
+    end
+  else
+    OB.ep = newEpoch()
+  end
+  OB.dirty = true
+end
+function OB.pending() return #OB.l - OB.h + 1 end
+function OB.compact()
+  if OB.h > 100 and OB.h > #OB.l / 2 then
+    local n = {}
+    for i = OB.h, #OB.l do n[#n + 1] = OB.l[i] end
+    OB.l, OB.h = n, 1
+  end
+end
+function OB.add(m)
+  local e = { s = OB.nx, t = N.realNow(DIR), m = N.cutU(m, 300) }
+  OB.nx = OB.nx + 1
+  OB.l[#OB.l + 1] = e
+  OB.bytes = OB.bytes + #e.m + 24
+  while OB.bytes > OB_LIMIT and OB.pending() > 1 do
+    local x = OB.l[OB.h]
+    OB.l[OB.h] = false
+    OB.h = OB.h + 1
+    OB.bytes = OB.bytes - #x.m - 24
+    OB.dr = OB.dr + 1
+  end
+  OB.compact()
+  OB.dirty = true
+end
+function OB.ackTo(s)
+  while OB.h <= #OB.l and OB.l[OB.h].s <= s do
+    OB.bytes = OB.bytes - #OB.l[OB.h].m - 24
+    OB.l[OB.h] = false
+    OB.h = OB.h + 1
+  end
+  OB.compact()
+  OB.dirty = true
+end
+function OB.save()
+  local l = {}
+  for i = OB.h, #OB.l do l[#l + 1] = OB.l[i] end
+  if writeTable(OUT_PATH, { ep = OB.ep, nx = OB.nx, dr = OB.dr, l = l }) then OB.dirty = false end
+  OB.savedAt = now()
+end
+
+---------------------------------------------------------------- отправка
+local function send(typ, body, to)
+  if not net then return false end
+  to = to or pc.addr
+  return net:send(to, typ, body)
+end
+
+local function flushLog()
+  if not net or not pcOnline() then return end
+  local t = now()
+  if inflight and t - inflight.at < 5 then return end
+  local batch, size = {}, 0
+  for i = OB.h, #OB.l do
+    local e = OB.l[i]
+    size = size + #e.m + 40
+    if #batch > 0 and size > 4500 then break end
+    batch[#batch + 1] = e
+    if #batch >= 60 then break end
+  end
+  if #batch == 0 then inflight = nil; return end
+  local dr = OB.dr > 0 and OB.dr or nil
+  send("log", { ep = OB.ep, dr = dr, l = batch })
+  inflight = { upto = batch[#batch].s, at = t, dr = dr or 0 }
+end
+
+---------------------------------------------------------------- данные для ПК
+local function progLib()
+  if cur.L then return cur.L end
+  return idle.L
+end
+local function progState()
+  if cur.L and cur.st then return cur.st end
+  return idle.st
+end
+local function phaseOf(st)
+  if not st then return nil end
+  if kind == "max" then return st.phase end
+  return st.job and st.job.phase or (st.final and "done") or nil
+end
+local function targetOf(st)
+  if not st then return nil end
+  if kind == "max" then return st.target end
+  return (st.job and st.job.target) or (st.final and st.final.target) or nil
+end
+local function isDone(st)
+  if not st then return false end
+  if kind == "max" then return st.phase == "done" end
+  return st.final ~= nil
+end
+
+-- настройки программы робота (max_cfg.lua / crops_cfg.lua) — только для показа на ПК
+local function progCfg()
+  if cur.pcfg then return cur.pcfg end
+  local L = progLib()
+  local c = {}
+  if L and L.loadMod then
+    local ok, t = pcall(L.loadMod, P.cfgName)
+    if ok and type(t) == "table" then c = t end
+  end
+  c.pos = type(c.pos) == "table" and c.pos or {}
+  for k, v in pairs(P.pos) do if type(c.pos[k]) ~= "table" then c.pos[k] = v end end
+  if L then cur.pcfg = c end   -- без библиотеки — только умолчания, не запоминаем
+  return c
+end
+
+local function genes(r)
+  if type(r) ~= "table" or r.gr == nil then return nil end
+  return { gr = tonumber(r.gr), ga = tonumber(r.ga), re = tonumber(r.re) }
+end
+
+local function statusBody()
+  local st = progState()
+  local L = progLib()
+  local b = { n = cfg.name, k = kind, v = VERSION, pv = L and L.VERSION, ep = OB.ep, s = ctl.state,
+    en = math.floor(computer.energy() / math.max(1, computer.maxEnergy()) * 100 + 0.5), q = OB.pending(),
+    err = ctl.lastErr, note = ctl.note, last = cur.last and N.cutU(cur.last, 120) or nil }
+  if ctl.state == "restart" and ctl.restartAt then b.ra = math.max(0, math.floor(ctl.restartAt - now())) end
+  if (ctl.state == "run") and cur.L and cur.L.stopRequested then b.s = "stopping" end
+  if st then
+    b.tg = targetOf(st)
+    b.ph = phaseOf(st)
+    b.stat = type(st.stat) == "table" and st.stat or nil
+    if kind == "max" then
+      b.best = genes(st.best)
+      local g = 0
+      for _, x in pairs(st.bags or {}) do if type(x) == "table" and x.goal then g = g + 1 end end
+      b.goal = g
+      b.goalN = tonumber(progCfg().goalCopies) or 2
+      b.fin = type(st.final) == "table" and { gr = st.final.gr, ga = st.final.ga, re = st.final.re, count = st.final.count } or nil
+    else
+      local pc2 = progCfg()
+      local cap = math.min(23, tonumber(pc2.goalGrowth) or 23)
+      local best, bestSc, par = nil, nil, 0
+      for _, r in pairs(st.cells or {}) do
+        if type(r) == "table" and r.id and r.id == b.tg then
+          par = par + 1
+          if r.gr and r.gr <= cap then
+            local sc = (r.ga or 0) + (r.gr or 0) - 4 * math.max(0, (r.re or 0) - 1)
+            if not bestSc or sc > bestSc then best, bestSc = r, sc end
+          end
+        end
+      end
+      b.best = genes(best)
+      b.par = par
+      local top = 0
+      for _, x in pairs(st.bags or {}) do if type(x) == "table" and x.top then top = top + 1 end end
+      b.top = top
+      b.topN = 1 + (tonumber(pc2.spareTop) or 2)
+      b.md = st.modeOverride or st.detected or pc2.mode or "auto"
+      b.disc = st.job and st.job.discovered or nil
+      b.fin = type(st.final) == "table" and { tg = st.final.target, gr = st.final.gr, ga = st.final.ga, re = st.final.re, q = st.final.quality } or nil
+    end
+  end
+  b.cnt = cur.cnt
+  local w = {}
+  if kind == "max" then
+    for _, x in ipairs(cur.warns or {}) do w[#w + 1] = N.cutU(x, 160) end
+  else
+    local t = now()
+    for _, a in pairs(cur.alerts) do if t - a.t < 1200 then w[#w + 1] = N.cutU(a.m, 160) end end
+  end
+  if not net then w[#w + 1] = "Нет сетевой карты" end
+  if #w > 0 then b.w = w end
+  return b
+end
+
+local function sendStatus(to)
+  if not net then return end
+  if not to and not pcOnline() then return end
+  local ok = pcall(function() send("st", statusBody(), to) end)
+  stDirty = false
+  lastStSent = now()
+  return ok
+end
+
+local function fieldBody()
+  local st = progState() or {}
+  local cells = {}
+  local Nsz = P.size
+  local function rec(c, r)
+    if type(r) ~= "table" then return c end
+    local id = r.id or r.assumed
+    if id then c.id = tostring(id); c.gr, c.ga, c.re = tonumber(r.gr), tonumber(r.ga), tonumber(r.re); c.sz = tonumber(r.size) end
+    if r.foreign then c.f = 1 end
+    if type(r.child) == "table" then c.ch = { gr = tonumber(r.child.gr), ga = tonumber(r.child.ga), re = tonumber(r.child.re), p = r.child.purpose } end
+    if r.dbl or r.double then c.d = 1 end
+    return c
+  end
+  local scells = type(st.cells) == "table" and st.cells or {}
+  if kind == "max" then
+    for x = 1, 3 do for z = 0, 2 do
+      local key = x .. "," .. z
+      cells[#cells + 1] = rec({ x = x, z = z, t = ((x + z) % 2 == 1) and "P" or "X" }, scells[key])
+    end end
+  else
+    local L = progLib()
+    local F
+    if L and L.buildField then
+      local ok, f = pcall(L.buildField, progCfg())
+      if ok then F = f end
+    end
+    if F then
+      Nsz = F.N
+      for _, c in ipairs(F.cells) do cells[#cells + 1] = rec({ x = c.x, z = c.z, t = c.t }, scells[c.key]) end
+    end
+  end
+  return { N = Nsz, k = kind, tg = targetOf(st), c = cells }
+end
+
+local function infoBody()
+  local c = progCfg()
+  local b = { k = kind, pos = c.pos, N = P.size }
+  if kind == "max" then
+    b.goal = { gr = 31, ga = 31, re = 1 }
+    b.startSeeds, b.goalCopies, b.sticksKeep = c.startSeeds or 5, c.goalCopies or 2, c.sticksKeep or 96
+    b.useWeedEx = c.useWeedEx ~= false
+    b.produce = c.produce or "trash"
+  else
+    b.N = tonumber(c.fieldSize) or 9
+    b.goal = { gr = math.min(23, tonumber(c.goalGrowth) or 23), ga = tonumber(c.goalGain) or 31, re = tonumber(c.maxResistance) or 1 }
+    b.useWeedEx = c.useWeedEx ~= false
+    b.produce = c.produce or "output"
+    b.mode = c.mode or "auto"
+    b.skipCenter = false
+    for _, s in ipairs(type(c.skip) == "table" and c.skip or {}) do if s == "center" then b.skipCenter = true end end
+    b.spareTop = c.spareTop or 2
+  end
+  return b
+end
+
+---------------------------------------------------------------- регулярные дела (таймер, перехваты)
+local function pump()
+  if pumping then return end
+  pumping = true
+  pcall(function()
+    local t = now()
+    if stDirty and t - lastStSent >= 1 then sendStatus() end
+    flushLog()
+    if OB.dirty and t - OB.savedAt > 30 then OB.save() end
+  end)
+  pumping = false
+end
+
+local function logLine(msg)
+  msg = tostring(msg or "")
+  if msg:match("^%s*$") then return end
+  cur.last = msg
+  OB.add(msg)
+  pump()
+end
+
+---------------------------------------------------------------- команды от ПК
+local function loadIdle(force)
+  if not force and idle.L and now() - idle.at < 10 then return end
+  idle.at = now()
+  if not idle.L then
+    local env = setmetatable({}, { __index = G })
+    env.loadfile = function(path, mode, e)
+      local f = io.open(path, "r")
+      if not f then return nil, "нет файла " .. tostring(path) end
+      local src = f:read("*a"); f:close()
+      return load(src, "=" .. path, "t", e or env)
+    end
+    env.print = function() end
+    local fn = env.loadfile(P.libPath)
+    if fn then
+      local ok, L = pcall(fn)
+      if ok and type(L) == "table" then idle.L = L end
+    end
+  end
+  if idle.L then
+    local ok, st = pcall(idle.L.loadState)
+    if ok and type(st) == "table" then idle.st = st end
+  end
+end
+
+local function speciesName(id)
+  local D = getD()
+  if D and D.ru then
+    local ok, s = pcall(D.ru, id)
+    if ok and s then return (tostring(s):gsub(" %(.*%)$", "")) end
+  end
+  return tostring(id)
+end
+
+-- запуск/продолжение: меняет файл состояния программы так же, как её меню (max: выбор культуры; crops: новая цель)
+local function applyStart(target)
+  loadIdle(true)
+  local L = idle.L
+  if not L then return false, "не загрузилась программа робота (" .. P.libPath .. ")" end
+  local st = idle.st or {}
+  local D = getD()
+  if target then
+    if not D or not D.species or not D.species[target] then return false, "неизвестная культура: " .. tostring(target) end
+  end
+  if kind == "max" then
+    st.cells = st.cells or {}; st.bags = st.bags or {}; st.stat = st.stat or {}; st.phase = st.phase or 1
+    if st.phase == "done" then
+      if not target then return false, "семечко уже готово — выбери культуру для нового запуска" end
+      st = { cells = {}, bags = {}, stat = {}, phase = 1, target = nil }   -- как «max new»
+    end
+    if not target then
+      if not st.target then return false, "культура не выбрана" end
+    elseif st.target ~= target then
+      if st.phase == "finish" then return false, "робот не закончил сбор поля — нажми ПРОДОЛЖИТЬ" end
+      -- как в меню max (chooseTarget)
+      st.target = target
+      st.phase = 1
+      st.best = nil
+      for _, b in pairs(st.bags or {}) do if type(b) == "table" then b.goal = nil end end
+      st.firstGoal, st.goalWait = nil, 0
+      for _, r in pairs(st.cells or {}) do if type(r) == "table" then r.child = nil end end
+    end
+  else
+    if target then
+      if st.job and st.job.phase == "finish" and st.job.target ~= target then
+        return false, "робот не закончил сбор поля — нажми ПРОДОЛЖИТЬ"
+      end
+      if not (st.job and st.job.target == target and st.job.phase ~= "done") then
+        -- как startJob в crops.lua
+        st.job = { target = target, phase = "discover", started = L.now(), discovered = 0 }
+        st.final = nil
+        st.warnMat = nil
+        local sp = D.species[target]
+        local function both(m) pcall(L.log, m); logLine(m) end
+        both("ЦЕЛЬ: " .. D.ru(target) .. ". " .. (sp.needs or ""))
+        if sp.parents and #sp.parents > 0 then
+          local names = {}
+          for _, p in ipairs(sp.parents) do names[#names + 1] = D.ru(p) end
+          both("  родители для открытия: " .. table.concat(names, ", ") .. " (" .. tostring(sp.chance) .. ")")
+        end
+        both("  положи в «Семена от игрока»: " .. D.startText(target))
+        if sp.ore then both("  !! ПОД ГРЯДКОЙ нужна: " .. sp.ore .. " — иначе растение не дозреет.") end
+      end
+    else
+      if not st.job or st.job.phase == "done" then return false, "цель не выбрана" end
+    end
+    if target then st.final = nil end
+  end
+  local ok, err = pcall(L.saveState, st)
+  if not ok then return false, "не записалось состояние: " .. tostring(err) end
+  idle.st = st
+  return true, targetOf(st)
+end
+
+local function remember(id, res)
+  recent[id] = res
+  recentOrder[#recentOrder + 1] = id
+  while #recentOrder > 20 do recent[table.remove(recentOrder, 1)] = nil end
+end
+
+local function doCmd(from, b)
+  local id = N.str(b.id, 40)
+  if not id then return end
+  if recent[id] then send("res", recent[id], from); return end
+  local op = N.str(b.op, 20)
+  local ok, msg = false, "неизвестная команда"
+  if op == "start" then
+    local target = b.target and N.str(b.target, 40) or nil
+    if cfg.job.running then
+      local tg = targetOf(progState())
+      if not target or target == tg then ok, msg = true, "Робот уже работает."
+      else ok, msg = false, "Робот сейчас работает. Сначала нажми СТОП." end
+    elseif cur.L or ctl.state == "run" or ctl.state == "stopping" then
+      ok, msg = false, "Робот ещё заканчивает обход и останавливается. Подожди, пока встанет, и запусти снова."
+    else
+      local okS, res = applyStart(target)
+      if okS then
+        cfg.job.running = true
+        cfg.job.target = res
+        saveCfg()
+        ctl.soft, ctl.now, ctl.nowFired = false, false, false
+        ctl.note = nil
+        logLine("Команда с ПК: запуск — " .. speciesName(res))
+        ok, msg = true, "Робот запускается: " .. speciesName(res)
+      else
+        ok, msg = false, res
+      end
+    end
+  elseif op == "stop" or op == "stopnow" then
+    if cfg.job.running then
+      ctl.soft = true
+      if op == "stopnow" then ctl.now = true end
+      if cur.L then cur.L.stopRequested = true end
+      cfg.job.running = false
+      saveCfg()
+      logLine(op == "stopnow" and "Команда с ПК: СТОП СРАЗУ (робот прервётся на ближайшем шаге и полетит домой)."
+        or "Команда с ПК: стоп после текущего обхода.")
+      ok, msg = true, op == "stopnow" and "Робот остановится сразу и полетит домой." or "Робот остановится после текущего обхода."
+    else
+      ok, msg = true, "Робот и так стоит."
+    end
+  elseif op == "rename" then
+    local name = trim(N.str(b.name, 40) or "")
+    if name == "" then ok, msg = false, "пустое имя"
+    else
+      cfg.name = N.cutU(name, 24); saveCfg(); redraw = true
+      ok, msg = true, "Имя: " .. cfg.name
+    end
+  elseif op == "field" then
+    ok, msg = true, "ok"
+    send("fld", fieldBody(), from)
+  elseif op == "info" then
+    ok, msg = true, "ok"
+    send("info", infoBody(), from)
+  elseif op == "status" then
+    ok, msg = true, "ok"
+  end
+  local res = { id = id, ok = ok, msg = msg }
+  remember(id, res)
+  send("res", res, from)
+  stDirty = true
+  sendStatus(from)
+end
+
+local function onModem(...)
+  if not net then return end
+  local ok, err = pcall(function(...)
+    local from, typ, body = net:accept(table.pack(...))
+    if not from then return end
+    if typ == "hi" then
+      local fresh = (pc.addr ~= from) or not pcOnline()
+      pc.addr, pc.seen = from, now()
+      if fresh then inflight = nil; redraw = true; send("info", infoBody(), from) end
+      sendStatus(from)
+      flushLog()
+    elseif typ == "ack" then
+      if from ~= pc.addr then return end
+      pc.seen = now()
+      local s = tonumber(body.s)
+      if body.ep == OB.ep and s then
+        OB.ackTo(s)
+        if inflight and s >= inflight.upto then
+          OB.dr = math.max(0, OB.dr - (inflight.dr or 0))
+          inflight = nil
+        elseif inflight then
+          inflight = nil
+        end
+        flushLog()
+      end
+    elseif typ == "cmd" then
+      if pc.addr ~= from or not pcOnline() then redraw = true end
+      pc.addr, pc.seen = from, now()
+      doCmd(from, body)
+    end
+  end, ...)
+  if not ok then pcall(function() local f = io.open(CRASH_PATH, "a"); if f then f:write("net: " .. tostring(err) .. "\n"); f:close() end end) end
+end
+
+local function onTimer()
+  pump()
+end
+
+-- «й»/«Й» (русская раскладка) работает как Q: стоп после обхода
+local function onKey(_, _, ch)
+  if cur.L and cfg.job.running and (ch == 1081 or ch == 1049) and not cur.L.stopRequested then
+    cur.L.stopRequested = true
+    realPrint("Й: остановлюсь после текущего обхода.")
+  end
+end
+
+---------------------------------------------------------------- запуск программы робота с перехватами
+-- Пока программа робота долго ездит без пауз (сверка поля и т.п.), сигналы копятся в очереди
+-- и сообщения ПК не обрабатываются. Раз в секунду забираем очередь: modem_message обрабатывают
+-- наши слушатели (OpenOS вызывает их внутри computer.pullSignal), остальные сигналы
+-- (клавиши и т.д.) кладём обратно в очередь в том же порядке — программа робота их получит.
+local lastDrain = -1e9
+local draining = false
+local function drainNet()
+  if not net or draining or now() - lastDrain < 1 then return end
+  lastDrain = now()
+  draining = true
+  local keep = {}
+  local ok, err = pcall(function()
+    for _ = 1, 16 do
+      local sig = table.pack(computer.pullSignal(0))
+      if sig.n == 0 or sig[1] == nil then break end
+      if sig[1] ~= "modem_message" then keep[#keep + 1] = sig end
+    end
+  end)
+  for _, sig in ipairs(keep) do pcall(computer.pushSignal, table.unpack(sig, 1, sig.n)) end
+  draining = false
+  if not ok then error(err, 0) end   -- Ctrl+Alt+C («interrupted») — как обычно
+end
+
+local function checkStop()
+  drainNet()
+  local L = cur.L
+  if L and ctl.soft and not L.stopRequested then L.stopRequested = true end
+  if ctl.now then
+    ctl.now = false
+    ctl.nowFired = true
+    if L then L.stopRequested = true end
+    error("interrupted (стоп с ПК)", 0)
+  end
+  pump()
+end
+
+local scr, inDraw = nil, false
+local function hookedPrint(...)
+  realPrint(...)
+  if inLog or suppress then return end
+  local parts = {}
+  for i = 1, select("#", ...) do parts[#parts + 1] = tostring((select(i, ...))) end
+  local line = table.concat(parts, "  ")
+  if kind == "max" then
+    -- экран MAX (draw) — в журнал не пишем, а разбираем предупреждения
+    if line:find("^MAX 3x3 v") then scr = { line }; inDraw = true; return end
+    if inDraw then
+      scr[#scr + 1] = line
+      if line:find("^Q — стоп") or #scr > 25 then
+        inDraw = false
+        local w = {}
+        for _, l in ipairs(scr) do
+          local m = l:match("^!! (.+)$")
+          if m then w[#w + 1] = m end
+        end
+        cur.warns = w
+        cur.screen = scr
+        stDirty = true
+      end
+      return
+    end
+  end
+  logLine(line)
+end
+
+local function hookLib(L)
+  cur.L = L
+  L.stopRequested = ctl.soft or false
+  local oLog = L.log
+  if type(oLog) == "function" then
+    L.log = function(msg)
+      inLog = true
+      local ok, r = pcall(oLog, msg)
+      inLog = false
+      logLine(msg)
+      if not ok then error(r, 0) end
+      return r
+    end
+  end
+  local oSave = L.saveState
+  if type(oSave) == "function" then
+    L.saveState = function(st, ...)
+      if type(st) == "table" then cur.st = st; stDirty = true end
+      return oSave(st, ...)
+    end
+  end
+  local oLoad = L.loadState
+  if type(oLoad) == "function" then
+    L.loadState = function(...)
+      local st = oLoad(...)
+      if type(st) == "table" then cur.st = st end
+      return st
+    end
+  end
+  local oSleep = L.sleep
+  if type(oSleep) == "function" then
+    L.sleep = function(sec)
+      checkStop()
+      local deadline = computer.uptime() + (tonumber(sec) or 0)
+      repeat
+        oSleep(math.min(math.max(deadline - computer.uptime(), 0), 1))
+        checkStop()
+      until computer.uptime() >= deadline
+    end
+  end
+  local oGo = L.go
+  if type(oGo) == "function" then
+    L.go = function(...) checkStop(); return oGo(...) end
+  end
+  local oCount = L.count
+  if type(oCount) == "function" then
+    L.count = function(k, ...)
+      local n = oCount(k, ...)
+      if type(k) == "string" and type(n) == "number" then cur.cnt[k] = n end
+      return n
+    end
+  end
+  local oAlert = L.alert
+  if type(oAlert) == "function" then
+    L.alert = function(key, msg, every)
+      if key ~= nil then cur.alerts[tostring(key)] = { m = tostring(msg), t = computer.uptime() }; stDirty = true end
+      return oAlert(key, msg, every)
+    end
+  end
+  local oBig = L.bigText
+  if type(oBig) == "function" then
+    L.bigText = function(words, ...)
+      suppress = true
+      local ok, r = pcall(oBig, words, ...)
+      suppress = false
+      if type(words) == "table" then logLine("=== " .. table.concat(words, " ") .. " ===") end
+      if not ok then error(r, 0) end
+      return r
+    end
+  end
+end
+
+local function makeEnv()
+  local env = setmetatable({}, { __index = G })
+  env.print = hookedPrint
+  env.loadfile = function(path, mode, e)
+    if type(path) ~= "string" then return nil, "плохой путь" end
+    local f, why = io.open(path, "r")
+    if not f then return nil, tostring(why or ("нет файла " .. path)) end
+    local src = f:read("*a"); f:close()
+    if src:sub(1, 1) == "#" then src = "--" .. src end
+    local fn, err = load(src, "=" .. path, "t", e or env)
+    if not fn then return nil, err end
+    if path:sub(-#P.lib) == P.lib then
+      return function(...)
+        local L = fn(...)
+        if type(L) == "table" then hookLib(L) end
+        return L
+      end
+    end
+    return fn
+  end
+  return env
+end
+
+local function runProgramOnce()
+  cur.L, cur.pcfg, cur.warns, cur.screen = nil, nil, {}, nil
+  scr, inDraw, inLog, suppress = nil, false, false, false
+  local env = makeEnv()
+  local fn, err = env.loadfile(P.main)
+  if not fn then return false, "не загрузилась " .. P.main .. ": " .. tostring(err) end
+  return pcall(fn, "run", "auto")
+end
+
+local function goHome()
+  local L = cur.L
+  if not (L and L.R and L.go) then return end
+  local h = progCfg().pos.home or P.pos.home
+  pcall(function()
+    if L.goP then L.goP(h) else L.go(h[1], h[2]) end
+    if L.faceHome then L.faceHome() end
+    if L.savePos then L.savePos() end
+  end)
+end
+
+local function crashNote(e)
+  pcall(function()
+    local f = io.open(CRASH_PATH, "a")
+    if f then f:write(string.format("[%8.0f] %s\n", computer.uptime(), e)); f:close() end
+  end)
+end
+
+local function safePull(t)
+  local ok, e = pcall(event.pull, t)
+  if not ok then
+    if tostring(e):find("interrupted") then return "interrupted" end
+    error(e, 0)
+  end
+  return e
+end
+
+local function runJob()
+  local fails, lastFail = 0, -1e9
+  -- на время работы своя копия библиотеки не нужна (память робота): программа загрузит свою
+  idle.L = nil
+  cur.pcfg = nil
+  pcall(collectgarbage)
+  while cfg.job.running do
+    ctl.state = "run"; ctl.lastErr = nil; ctl.note = nil
+    stDirty = true; pump()
+    local ok, err = runProgramOnce()
+    if ctl.nowFired then goHome() end
+    local st = cur.st
+    if st then idle.st = st end
+    if ok then
+      cfg.job.running = false
+      if isDone(st) then
+        ctl.note = "СЕМЕЧКО ГОТОВО"
+        logLine("Готово: семечко выведено (" .. speciesName(targetOf(st)) .. ").")
+      elseif ctl.soft or ctl.nowFired then
+        ctl.note = "Остановлен с ПК"
+        logLine("Робот остановлен по команде с ПК.")
+      elseif cur.L and cur.L.stopRequested then
+        ctl.note = "Остановлен на роботе (Q)"
+        logLine("Робот остановлен на самом роботе (клавиша Q/Й).")
+      else
+        ctl.note = "Программа остановилась"
+        logLine("Программа робота остановилась (подробности выше в журнале).")
+      end
+    else
+      err = tostring(err)
+      if err:find("interrupted") then
+        cfg.job.running = false
+        if ctl.nowFired or ctl.soft then
+          ctl.note = "Остановлен с ПК"
+          logLine("Робот остановлен по команде с ПК (сразу).")
+        else
+          ctl.note = "Остановлен на роботе (Ctrl+Alt+C)"
+          logLine("Робот остановлен на самом роботе (Ctrl+Alt+C).")
+        end
+      else
+        -- сбой: как run.lua — записать и перезапустить
+        if computer.uptime() - lastFail > 3600 then fails = 0 end
+        fails = fails + 1
+        lastFail = computer.uptime()
+        crashNote(err)
+        ctl.lastErr = N.cutU(err, 200)
+        local wait = (fails > 10) and 120 or 15
+        logLine("Сбой программы: " .. err)
+        logLine("Перезапуск через " .. wait .. " с.")
+        realPrint("Сбой: " .. err)
+        realPrint("Перезапуск через " .. wait .. " с (Ctrl+Alt+C — отмена).")
+        ctl.state = "restart"
+        ctl.restartAt = computer.uptime() + wait
+        stDirty = true; pump()
+        while cfg.job.running and computer.uptime() < ctl.restartAt do
+          if safePull(0.5) == "interrupted" then
+            cfg.job.running = false
+            ctl.note = "Остановлен на роботе (Ctrl+Alt+C)"
+            logLine("Перезапуск отменён на роботе (Ctrl+Alt+C).")
+          end
+        end
+        ctl.restartAt = nil
+      end
+    end
+    saveCfg()
+  end
+  ctl.state = (ctl.note == "СЕМЕЧКО ГОТОВО") and "done" or "idle"
+  ctl.soft, ctl.now, ctl.nowFired = false, false, false
+  cur.L = nil
+  cur.alerts, cur.warns = {}, {}
+  idle.at = -1e9
+  pcall(collectgarbage)
+  pcall(loadIdle, true)
+  pcall(OB.save)
+  stDirty = true; pump()
+  redraw = true
+end
+
+---------------------------------------------------------------- экран робота
+local lastLink
+local function drawIdle()
+  redraw = false
+  lastLink = pcOnline()
+  pcall(function() require("term").clear() end)
+  realPrint("=== Пульт роботов IC2 v" .. VERSION .. " ===")
+  realPrint("Робот: " .. tostring(cfg.name) .. "   (" .. P.title .. ")")
+  realPrint("")
+  if net then
+    realPrint("Подойдите к ПК для управления.")
+    realPrint("")
+    realPrint(lastLink and "Связь с ПК: ЕСТЬ" or "Связь с ПК: нет (жду ПК...)")
+  else
+    realPrint("НЕТ БЕСПРОВОДНОЙ СЕТЕВОЙ КАРТЫ — с ПК управлять нельзя.")
+  end
+  if ctl.note then realPrint(""); realPrint("Последнее: " .. ctl.note) end
+  if ctl.note == "СЕМЕЧКО ГОТОВО" then realPrint("Готовые мешки — в сундуке «Готовые».") end
+  realPrint("")
+  realPrint("Ctrl+Alt+C — выход в консоль.")
+end
+
+---------------------------------------------------------------- старт
+local function askName()
+  while true do
+    io.write("Задайте имя робота (например: Хмель 3x3): ")
+    local ok, s = pcall(io.read)
+    if not ok or s == nil then return nil end
+    s = trim(s)
+    if s ~= "" then return N.cutU(s, 24) end
+    print("Имя не может быть пустым.")
+  end
+end
+
+local function detectKind(interactive)
+  local hasMax, hasCrops = fs.exists(PROGS.max.main), fs.exists(PROGS.crops.main)
+  if cfg.kind and PROGS[cfg.kind] and fs.exists(PROGS[cfg.kind].main) then return cfg.kind end
+  if hasMax and not hasCrops then return "max" end
+  if hasCrops and not hasMax then return "crops" end
+  if not hasMax and not hasCrops then return nil end
+  if not interactive then return "max" end
+  while true do
+    io.write("На роботе есть обе программы. Какую водить с ПК? 1 — MAX 3x3, 2 — 9x9: ")
+    local ok, s = pcall(io.read)
+    if not ok or s == nil then return nil end
+    s = trim(s)
+    if s == "1" then return "max" end
+    if s == "2" then return "crops" end
+  end
+end
+
+local function help()
+  print("crops                  — пульт (имя, связь с ПК, ждёт команды)")
+  print("crops rename           — сменить имя робота")
+  print("crops autostart on|off — пульт сам при включении робота")
+  print("Остальные «crops ...» (run, test, menu...) — команды робота 9x9.")
+end
+
+local function main()
+  if not fs.exists(DIR) then fs.makeDirectory(DIR) end
+  cfg = loadCfg()
+  local cmd = args[1]
+  local AUTO = (cmd == "auto")
+  if cmd == "help" or cmd == "-h" then help(); return end
+  if cmd == "autostart" then
+    local on = (args[2] ~= "off")
+    setAutostart(on)
+    print(on and "Автозапуск пульта включён (строка в /home/.shrc). Старый автозапуск программы робота убран."
+      or "Автозапуск пульта выключен. Вернуть старый: /home/max/setup.lua autorun  или  /home/crops/setup.lua autorun")
+    return
+  end
+  if cmd == "rename" then
+    local n = askName()
+    if n then cfg.name = n; saveCfg(); print("Имя: " .. n) end
+    return
+  end
+  if cmd ~= nil and not AUTO then help(); return end
+
+  kind = detectKind(not AUTO)
+  if not kind then
+    print("Нет программы робота. Сначала установи MAX 3x3 (install_ic2crops_max.lua) или 9x9 (install_ic2crops.lua).")
+    return
+  end
+  P = PROGS[kind]
+  if cfg.kind ~= kind then cfg.kind = kind; saveCfg() end
+  if not cfg.name then
+    if AUTO then cfg.name = "Робот " .. tostring(computer.address and computer.address() or "????"):sub(1, 4)
+    else
+      local n = askName()
+      if not n then print("Выход."); return end
+      cfg.name = n
+    end
+    saveCfg()
+  end
+  if component.isAvailable("modem") then
+    net = N.new(component.modem, cfg.range)
+  end
+  if not net and not cfg.job.running and not AUTO then
+    print("Нет сетевой карты. Вставь в робота беспроводную сетевую карту (Wireless Network Card).")
+    return
+  end
+  OB.load()
+  loadIdle(true)
+  if cfg.job.running then logLine("Робот включился — продолжаю работу.") end
+
+  local timer = event.timer(1, onTimer, math.huge)
+  event.listen("modem_message", onModem)
+  event.listen("key_down", onKey)
+  local function cleanup()
+    pcall(event.ignore, "modem_message", onModem)
+    pcall(event.ignore, "key_down", onKey)
+    pcall(event.cancel, timer)
+    pcall(OB.save)
+    pcall(saveCfg)
+  end
+  local ok, err = pcall(function()
+    if net then pcall(send, "st", statusBody(), nil) end   -- объявиться всем ПК
+    while true do
+      if cfg.job.running then runJob() end
+      if redraw or lastLink ~= pcOnline() then drawIdle() end
+      if safePull(0.5) == "interrupted" then return end
+      pump()
+    end
+  end)
+  cleanup()
+  pcall(function() require("term").clear() end)
+  if not ok then
+    print("Ошибка пульта: " .. tostring(err))
+    crashNote("пульт: " .. tostring(err))
+    if AUTO then error(err, 0) end
+  else
+    print("Пульт выключен. Снова: crops")
+  end
+end
+
+main()
