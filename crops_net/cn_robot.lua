@@ -1,9 +1,9 @@
--- cn_robot.lua : «Пульт роботов IC2» — часть РОБОТА (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.0.0
+-- cn_robot.lua : «Пульт роботов IC2» — часть РОБОТА (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.1.0
 -- Запуск: crops            — пульт: имя робота, связь с ПК, ждать команды
 --         crops auto       — то же, без вопросов (из /home/.shrc при включении робота)
 --         crops rename     — сменить имя робота
 --         crops autostart on|off — автозапуск пульта при включении робота
--- Логику фермы НЕ меняет: запускает ту же программу робота (/home/max/max.lua или /home/crops/crops.lua)
+-- Логику фермы НЕ меняет: запускает ту же программу робота (/home/max/max.lua, /home/crops/crops.lua или /home/auto/auto.lua)
 -- командой «run auto», а связь с ПК добавляет снаружи (перехват L.log / L.sleep / L.go / L.saveState).
 -- Нужна беспроводная сетевая карта (Wireless Network Card) в роботе.
 local args = { ... }
@@ -21,7 +21,8 @@ local OUT_PATH = DIR .. "/outbox.dat"
 local CRASH_PATH = DIR .. "/crash.log"
 local AUTO_LINE = "/home/cnet/cn_robot.lua auto"
 local OLD_AUTO = { ["/home/max/run.lua"] = true, ["/home/crops/run.lua"] = true, ["crops run"] = true,
-  ["crops run auto"] = true, [AUTO_LINE] = true, ["crops auto"] = true }
+  ["crops run auto"] = true, [AUTO_LINE] = true, ["crops auto"] = true,
+  ["/home/auto/auto.lua run"] = true, ["/home/auto/auto.lua run auto"] = true, ["auto run"] = true, ["auto run auto"] = true }
 
 local function loadNet()
   local fn, err = loadfile(DIR .. "/cn_net.lua")
@@ -39,7 +40,11 @@ local PROGS = {
   crops = { main = "/home/crops/crops.lua", libPath = "/home/crops/crops_lib.lua", lib = "crops_lib.lua", title = "9x9",
     cfgName = "crops_cfg", size = 9,
     pos = { home = { 0, 0 }, supply = { 0, 1 }, output = { 0, 2 }, trash = { 0, 3 }, input = { 0, 4 }, scan = { 0, 5 } } },
+  auto = { main = "/home/auto/auto.lua", libPath = "/home/auto/auto_lib.lua", lib = "auto_lib.lua", title = "АВТО 9x9",
+    cfgName = "auto_cfg", size = 9,
+    pos = { home = { 0, 0 }, supply = { 0, 1 }, output = { 0, 2 }, trash = { 0, 3 }, store = { 0, 4 } } },
 }
+local KIND_ORDER = { "max", "crops", "auto" }
 
 ---------------------------------------------------------------- файлы
 local function readTable(p)
@@ -90,7 +95,7 @@ local function setAutostart(on)
 end
 
 ---------------------------------------------------------------- состояние пульта
-local kind, P            -- "max" | "crops", PROGS[kind]
+local kind, P            -- "max" | "crops" | "auto", PROGS[kind]
 local net                -- связь (nil — нет карты)
 local pc = { addr = nil, seen = -1e9 }
 local ctl = { soft = false, now = false, nowFired = false, state = "idle", restartAt = nil, lastErr = nil, note = nil }
@@ -212,6 +217,13 @@ end
 local function phaseOf(st)
   if not st then return nil end
   if kind == "max" then return st.phase end
+  if kind == "auto" then
+    -- как L.phaseOf в auto_lib.lua: prep | discover | stat | top | finish | done | wait
+    if type(st.job) ~= "table" then return st.final and "done" or nil end
+    if st.need and st.job.phase ~= "done" then return "wait" end
+    if st.job.phase == "breed" then return st.job.sub or "discover" end
+    return st.job.phase
+  end
   return st.job and st.job.phase or (st.final and "done") or nil
 end
 local function targetOf(st)
@@ -222,6 +234,7 @@ end
 local function isDone(st)
   if not st then return false end
   if kind == "max" then return st.phase == "done" end
+  if kind == "auto" then return st.job ~= nil and st.job.phase == "done" end
   return st.final ~= nil
 end
 
@@ -264,6 +277,52 @@ local function statusBody()
       b.goal = g
       b.goalN = tonumber(progCfg().goalCopies) or 2
       b.fin = type(st.final) == "table" and { gr = st.final.gr, ga = st.final.ga, re = st.final.re, count = st.final.count } or nil
+    elseif kind == "auto" then
+      local pc2 = progCfg()
+      local cap = math.min(23, tonumber(pc2.goalGrowth) or 23)
+      local job = type(st.job) == "table" and st.job or {}
+      local plan = type(st.plan) == "table" and st.plan or {}
+      local steps = type(plan.steps) == "table" and plan.steps or {}
+      local si = math.max(1, math.min(#steps, tonumber(job.step) or 1))
+      local sid = (#steps > 0 and type(steps[si]) == "table") and steps[si].id or b.tg
+      local best, bestSc, par, parS = nil, nil, 0, 0
+      for _, r in pairs(st.cells or {}) do
+        if type(r) == "table" and r.id then
+          if r.id == b.tg then
+            par = par + 1
+            if r.gr and r.gr <= cap then
+              local sc = (r.ga or 0) + (r.gr or 0) - 4 * math.max(0, (r.re or 0) - 1)
+              if not bestSc or sc > bestSc then best, bestSc = r, sc end
+            end
+          end
+          if r.id == sid then parS = parS + 1 end
+        end
+      end
+      b.best = genes(best)
+      b.par = par
+      b.sid, b.parS = sid, parS
+      b.step, b.nst = (#steps > 0) and si or 0, #steps
+      b.say = type(st.planSay) == "string" and N.cutU(st.planSay, 190) or nil
+      b.src = plan.source
+      local top = 0
+      for _, x in pairs(st.bags or {}) do if type(x) == "table" and x.top then top = top + 1 end end
+      b.top = top
+      b.topN = tonumber(pc2.topBags) or 3
+      b.stepN = tonumber(pc2.stepParents) or 6
+      if type(st.need) == "table" then b.need = N.cutU(tostring(st.need.t or st.need.k or "?"), 150) end
+      local nskip = 0
+      for _ in pairs(type(st.skip) == "table" and st.skip or {}) do nskip = nskip + 1 end
+      local prep = type(st.prep) == "table" and st.prep or {}
+      b.prep = { n = tonumber(prep.n) or 0, all = (tonumber(pc2.fieldSize) or 9) ^ 2, skip = nskip, done = prep.done and true or nil }
+      b.mutN = tonumber(st.mutN) or 0
+      if type(st.stock) == "table" then
+        local stk, n = {}, 0
+        for id, v in pairs(st.stock) do
+          if type(id) == "string" and #id <= 16 and tonumber(v) and n < 30 then stk[id] = tonumber(v); n = n + 1 end
+        end
+        b.stk = stk
+      end
+      b.fin = type(st.final) == "table" and { tg = st.final.target, gr = st.final.gr, ga = st.final.ga, re = st.final.re, q = st.final.quality, n = st.final.n } or nil
     else
       local pc2 = progCfg()
       local cap = math.min(23, tonumber(pc2.goalGrowth) or 23)
@@ -298,6 +357,29 @@ local function statusBody()
   end
   if not net then w[#w + 1] = "Нет сетевой карты" end
   if #w > 0 then b.w = w end
+  -- «ОШИБКА» на ПК: робот работает, но стоит из-за проблемы (нет палок, сундук полон, застрял, сбой, не хватает ресурсов)
+  local bad
+  if ctl.state == "restart" then bad = "сбой программы: " .. tostring(ctl.lastErr or "?")
+  elseif ctl.state == "run" or ctl.state == "stopping" then
+    if kind == "auto" and b.need then bad = "не хватает: " .. b.need end
+    if not bad and kind == "max" then
+      local BADW = { "НЕТ ПАЛОК", "НЕ ВИДИТ ГЕНЫ", "Нет сундука", "полон", "пропало", "Положи 1" }
+      for _, m in ipairs(cur.warns or {}) do
+        for _, k in ipairs(BADW) do if tostring(m):find(k, 1, true) then bad = m; break end end
+        if bad then break end
+      end
+    end
+    if not bad and kind ~= "max" then
+      local t = now()
+      local BADA = { sticks = true, nostick = true, invfull = true, outfull = true, nosupply = true, noout = true, notrash = true,
+        noinput = true, nomat = true, scanfull = true, path = true, plan = true, charge = true, need = true, needseed = true,
+        nochest = true, full = true, notrowel = true }
+      for k, a in pairs(cur.alerts) do
+        if t - a.t < 180 and BADA[k] then bad = a.m; break end
+      end
+    end
+  end
+  if bad then b.bad = N.cutU(bad, 150) end
   return b
 end
 
@@ -329,6 +411,24 @@ local function fieldBody()
       local key = x .. "," .. z
       cells[#cells + 1] = rec({ x = x, z = z, t = ((x + z) % 2 == 1) and "P" or "X" }, scells[key])
     end end
+  elseif kind == "auto" then
+    local L = progLib()
+    local F
+    if L and L.buildField then
+      local ok, f = pcall(L.buildField, progCfg(), {})
+      if ok then F = f end
+    end
+    if F then
+      Nsz = F.N
+      local skip = type(st.skip) == "table" and st.skip or {}
+      local prepCells = type(st.prep) == "table" and type(st.prep.cells) == "table" and st.prep.cells or {}
+      local prepDone = type(st.prep) == "table" and st.prep.done
+      for _, c in ipairs(F.cells) do
+        local cc = rec({ x = c.x, z = c.z, t = c.t }, scells[c.key])
+        if skip[c.key] then cc.sk = 1 elseif not prepDone and not prepCells[c.key] then cc.np = 1 end
+        cells[#cells + 1] = cc
+      end
+    end
   else
     local L = progLib()
     local F
@@ -352,6 +452,11 @@ local function infoBody()
     b.startSeeds, b.goalCopies, b.sticksKeep = c.startSeeds or 5, c.goalCopies or 2, c.sticksKeep or 96
     b.useWeedEx = c.useWeedEx ~= false
     b.produce = c.produce or "trash"
+  elseif kind == "auto" then
+    b.N = tonumber(c.fieldSize) or 9
+    b.goal = { gr = math.min(23, tonumber(c.goalGrowth) or 23), ga = tonumber(c.goalGain) or 31, re = tonumber(c.maxResistance) or 1 }
+    b.topBags = tonumber(c.topBags) or 3
+    b.stepN = tonumber(c.stepParents) or 6
   else
     b.N = tonumber(c.fieldSize) or 9
     b.goal = { gr = math.min(23, tonumber(c.goalGrowth) or 23), ga = tonumber(c.goalGain) or 31, re = tonumber(c.maxResistance) or 1 }
@@ -448,6 +553,29 @@ local function applyStart(target)
       st.firstGoal, st.goalWait = nil, 0
       for _, r in pairs(st.cells or {}) do if type(r) == "table" then r.child = nil end end
     end
+  elseif kind == "auto" then
+    if target then
+      if st.job and st.job.phase == "finish" and st.job.target ~= target then
+        return false, "робот не закончил снятие поля — нажми ПРОДОЛЖИТЬ"
+      end
+      if not (st.job and st.job.target == target and st.job.phase ~= "done") then
+        L.newJob(st, target)
+        local function both(m) pcall(L.log, m); logLine(m) end
+        local sp = D.species[target]
+        both("ЦЕЛЬ: " .. D.ru(target) .. ". " .. (sp.needs or ""))
+        if L.PL and L.PL.plan then
+          local okP, pl = pcall(L.PL.plan, D, target, type(st.stock) == "table" and st.stock or {}, { fieldN = 9 })
+          if okP and type(pl) == "table" and pl.ok then
+            both("ПЛАН: " .. tostring(L.PL.sayChain(D, pl)))
+            for _, l in ipairs(L.PL.stepLines(D, pl)) do both("  " .. l) end
+          elseif okP and type(pl) == "table" then
+            return false, tostring(pl.err)
+          end
+        end
+      end
+    else
+      if not st.job or st.job.phase == "done" then return false, "культура не выбрана" end
+    end
   else
     if target then
       if st.job and st.job.phase == "finish" and st.job.target ~= target then
@@ -542,6 +670,55 @@ local function doCmd(from, b)
     send("info", infoBody(), from)
   elseif op == "status" then
     ok, msg = true, "ok"
+  elseif op == "plan" then
+    local st = progState() or {}
+    if kind ~= "auto" then ok, msg = false, "план есть только у робота АВТО 9x9"
+    else
+      local pl = type(st.plan) == "table" and st.plan or {}
+      if not pl.ok and targetOf(st) then
+        -- план ещё не выбран программой (только что запущен / пересчёт) — посчитать тут же
+        local L = progLib()
+        if not L then loadIdle(true); L = idle.L end
+        if L and L.PL and L.PL.plan and getD() then
+          local okP, p2 = pcall(L.PL.plan, getD(), targetOf(st), type(st.stock) == "table" and st.stock or {}, { fieldN = 9 })
+          if okP and type(p2) == "table" then pl = p2 end
+        end
+      end
+      local steps = {}
+      for i, x in ipairs(type(pl.steps) == "table" and pl.steps or {}) do
+        if i > 20 then break end
+        if type(x) == "table" then
+          steps[#steps + 1] = { id = N.str(x.id, 40), from = N.str(x.from, 40), chance = tonumber(x.chance), hours = tonumber(x.hours), crosses = tonumber(x.crosses) }
+        end
+      end
+      local stk = {}
+      for id, v in pairs(type(st.stock) == "table" and st.stock or {}) do if type(id) == "string" and tonumber(v) then stk[id] = tonumber(v) end end
+      ok, msg = true, "ok"
+      send("pln", { ok = pl.ok and true or false, target = targetOf(st), source = N.str(pl.source, 40), sourceHave = tonumber(pl.sourceHave),
+        hours = tonumber(pl.hours), direct = pl.direct and true or false, startNeed = tonumber(pl.startNeed), startMin = tonumber(pl.startMin),
+        ores = type(pl.ores) == "table" and pl.ores or nil, steps = steps, step = st.job and tonumber(st.job.step) or 1,
+        phase = phaseOf(st), say = N.str(st.planSay, 300), err = N.str(st.planErr, 200), stk = stk,
+        prepDone = type(st.prep) == "table" and st.prep.done and true or false }, from)
+    end
+  elseif op == "mut" then
+    local L = progLib()
+    if not L then loadIdle(true); L = idle.L end
+    if kind ~= "auto" or not L or not L.loadMut then ok, msg = false, "у этого робота нет списка «Намутилось»"
+    else
+      local okM, m = pcall(L.loadMut)
+      local list = {}
+      if okM and type(m) == "table" and type(m.l) == "table" then
+        for i = #m.l, math.max(1, #m.l - 59), -1 do
+          local e = m.l[i]
+          if type(e) == "table" then
+            list[#list + 1] = { id = N.str(e.id, 40), ru = N.str(e.ru, 40), gr = tonumber(e.gr), ga = tonumber(e.ga), re = tonumber(e.re),
+              t = tonumber(e.t), last = tonumber(e.last), n = tonumber(e.n), c = tonumber(e.c), tg = N.str(e.tg, 40) }
+          end
+        end
+      end
+      ok, msg = true, "ok"
+      send("mut", { l = list, total = okM and type(m) == "table" and tonumber(m.total) or 0 }, from)
+    end
   end
   local res = { id = id, ok = ok, msg = msg }
   remember(id, res)
@@ -719,6 +896,16 @@ local function hookLib(L)
     L.alert = function(key, msg, every)
       if key ~= nil then cur.alerts[tostring(key)] = { m = tostring(msg), t = computer.uptime() }; stDirty = true end
       return oAlert(key, msg, every)
+    end
+  end
+  local oShow = L.show
+  if type(oShow) == "function" then
+    L.show = function(...)
+      suppress = true
+      local ok, r = pcall(oShow, ...)
+      suppress = false
+      if not ok then error(r, 0) end
+      return r
     end
   end
   local oBig = L.bigText
@@ -906,19 +1093,22 @@ local function askName()
 end
 
 local function detectKind(interactive)
-  local hasMax, hasCrops = fs.exists(PROGS.max.main), fs.exists(PROGS.crops.main)
   if cfg.kind and PROGS[cfg.kind] and fs.exists(PROGS[cfg.kind].main) then return cfg.kind end
-  if hasMax and not hasCrops then return "max" end
-  if hasCrops and not hasMax then return "crops" end
-  if not hasMax and not hasCrops then return nil end
-  if not interactive then return "max" end
+  local have = {}
+  for _, k in ipairs(KIND_ORDER) do if fs.exists(PROGS[k].main) then have[#have + 1] = k end end
+  if #have == 0 then return nil end
+  if #have == 1 then return have[1] end
+  if not interactive then
+    for _, k in ipairs({ "auto", "max", "crops" }) do for _, h in ipairs(have) do if h == k then return k end end end
+  end
   while true do
-    io.write("На роботе есть обе программы. Какую водить с ПК? 1 — MAX 3x3, 2 — 9x9: ")
+    local opts = {}
+    for i, k in ipairs(have) do opts[#opts + 1] = i .. " — " .. PROGS[k].title end
+    io.write("На роботе несколько программ. Какую водить с ПК? " .. table.concat(opts, ", ") .. ": ")
     local ok, s = pcall(io.read)
     if not ok or s == nil then return nil end
-    s = trim(s)
-    if s == "1" then return "max" end
-    if s == "2" then return "crops" end
+    local n = tonumber(trim(s))
+    if n and have[n] then return have[n] end
   end
 end
 
@@ -951,7 +1141,7 @@ local function main()
 
   kind = detectKind(not AUTO)
   if not kind then
-    print("Нет программы робота. Сначала установи MAX 3x3 (install_ic2crops_max.lua) или 9x9 (install_ic2crops.lua).")
+    print("Нет программы робота. Сначала установи MAX 3x3 (install_ic2crops_max.lua), 9x9 (install_ic2crops.lua) или АВТО 9x9 (install_ic2auto.lua).")
     return
   end
   P = PROGS[kind]

@@ -31,7 +31,7 @@ local function writeTable(p, t)
 end
 C.readTable, C.writeTable = readTable, writeTable
 
-local KINDS = { max = true, crops = true }
+local KINDS = { max = true, crops = true, auto = true }
 
 -- o = { dir = "/home/cnet", net = объект N.new (или nil) }
 function C.new(o)
@@ -49,6 +49,12 @@ function C.new(o)
   cfg.logSize = tonumber(cfg.logSize) or 65536
   cfg.logKeep = math.max(1, math.min(9, math.floor(tonumber(cfg.logKeep) or 3)))
   cfg.range = tonumber(cfg.range) or 64
+  -- совладельцы (управляют роботами, но не добавляют владельцев). Старый ПК: списка нет — владелец остаётся главным.
+  local co = {}
+  if type(cfg.co) == "table" then
+    for _, n in ipairs(cfg.co) do if type(n) == "string" and n ~= "" and #co < 20 then co[#co + 1] = n end end
+  end
+  cfg.co = co
   self.cfg = cfg
   if not fs.exists(self.dir .. "/logs") then fs.makeDirectory(self.dir .. "/logs") end
   return self
@@ -64,6 +70,38 @@ function C:touch() self.dirty = true; self.changed = true end
 
 function C:owner() return self.cfg.owner end
 function C:setOwner(name) self.cfg.owner = name; self:touch(); self:save(true) end
+local function lowerNick(s)
+  s = tostring(s or "")
+  local ok, u = pcall(require, "unicode")
+  if ok and u and u.lower then local ok2, r = pcall(u.lower, s); if ok2 and r then return r end end
+  return s:lower()
+end
+C.lowerNick = lowerNick
+local function same(a, b) return a ~= nil and b ~= nil and lowerNick(a) == lowerNick(b) end
+-- главный владелец (может добавлять/убирать совладельцев)
+function C:isMain(name) return same(name, self.cfg.owner) end
+function C:coOwners() return self.cfg.co end
+function C:isCo(name)
+  for _, n in ipairs(self.cfg.co) do if same(n, name) then return true end end
+  return false
+end
+-- может управлять роботами: главный или совладелец
+function C:isOwner(name) return self:isMain(name) or self:isCo(name) end
+function C:addCo(name)
+  if type(name) ~= "string" or name == "" then return false, "нет имени" end
+  if self:isMain(name) then return false, "это главный владелец" end
+  if self:isCo(name) then return false, "уже владелец" end
+  if #self.cfg.co >= 20 then return false, "слишком много владельцев (20)" end
+  self.cfg.co[#self.cfg.co + 1] = name
+  self:touch(); self:save(true)
+  return true
+end
+function C:removeCo(name)
+  for i, n in ipairs(self.cfg.co) do
+    if same(n, name) then table.remove(self.cfg.co, i); self:touch(); self:save(true); return true end
+  end
+  return false
+end
 
 function C:rec(addr) return self.cfg.robots[addr] end
 function C:rtOf(addr)
@@ -246,7 +284,7 @@ function C:handle(from, typ, b)
         if type(c) == "table" and N.num(c.x, 0, 99) and N.num(c.z, 0, 99) then
           local cc = { x = N.num(c.x), z = N.num(c.z), t = (c.t == "P") and "P" or "X", id = N.str(c.id, 40),
             gr = N.num(c.gr, 0, 99), ga = N.num(c.ga, 0, 99), re = N.num(c.re, 0, 99), sz = N.num(c.sz, 0, 99),
-            f = c.f and true or nil, d = c.d and true or nil }
+            f = c.f and true or nil, d = c.d and true or nil, sk = c.sk and true or nil, np = c.np and true or nil }
           if type(c.ch) == "table" then
             cc.ch = { gr = N.num(c.ch.gr, 0, 99), ga = N.num(c.ch.ga, 0, 99), re = N.num(c.ch.re, 0, 99), p = N.str(c.ch.p, 20) }
           end
@@ -257,6 +295,52 @@ function C:handle(from, typ, b)
       rt.fldAt = self:now()
       self.changed = true
     end
+  elseif typ == "mut" then
+    -- список «Намутилось» (робот АВТО 9x9)
+    rt.seen = self:now()
+    local l = {}
+    if type(b.l) == "table" then
+      for i = 1, math.min(#b.l, 60) do
+        local e = b.l[i]
+        if type(e) == "table" and N.str(e.id, 40) then
+          l[#l + 1] = { id = N.str(e.id, 40), ru = N.str(e.ru, 40), gr = N.num(e.gr, 0, 99), ga = N.num(e.ga, 0, 99), re = N.num(e.re, 0, 99),
+            t = N.num(e.t), last = N.num(e.last), n = N.num(e.n, 0, 1e6), c = N.num(e.c, 0, 1e6), tg = N.str(e.tg, 40) }
+        end
+      end
+    end
+    rt.mut = { l = l, total = N.num(b.total, 0, 1e6) }
+    rt.mutAt = self:now()
+    self.changed = true
+  elseif typ == "pln" then
+    -- текущий план робота АВТО 9x9 (цепочка скрещиваний)
+    rt.seen = self:now()
+    local steps = {}
+    if type(b.steps) == "table" then
+      for i = 1, math.min(#b.steps, 20) do
+        local x = b.steps[i]
+        if type(x) == "table" and N.str(x.id, 40) then
+          steps[#steps + 1] = { id = N.str(x.id, 40), from = N.str(x.from, 40), chance = N.num(x.chance, 0, 100) or 0,
+            hours = N.num(x.hours, 0, 1e6) or 0, crosses = N.num(x.crosses, 0, 1e7) or 0 }
+        end
+      end
+    end
+    local ores = {}
+    if type(b.ores) == "table" then for i = 1, math.min(#b.ores, 4) do local o = N.str(b.ores[i], 40); if o then ores[#ores + 1] = o end end end
+    local stk = {}
+    local n = 0
+    if type(b.stk) == "table" then
+      for id, v in pairs(b.stk) do
+        n = n + 1
+        if n > 200 then break end
+        if type(id) == "string" and #id <= 40 and N.num(v) then stk[id] = N.num(v) end
+      end
+    end
+    rt.pln = { ok = b.ok and true or false, target = N.str(b.target, 40), source = N.str(b.source, 40), sourceHave = N.num(b.sourceHave, 0, 1e6) or 0,
+      hours = N.num(b.hours, 0, 1e6) or 0, direct = b.direct and true or false, startNeed = N.num(b.startNeed, 0, 1e4) or 0,
+      startMin = N.num(b.startMin, 0, 1e4) or 0, ores = ores, steps = steps, step = N.num(b.step, 0, 99) or 1, phase = N.str(b.phase, 20),
+      say = N.str(b.say, 300), err = N.str(b.err, 200), stk = stk, prepDone = b.prepDone and true or false }
+    rt.plnAt = self:now()
+    self.changed = true
   elseif typ == "info" then
     rt.seen = self:now()
     local rec = self.cfg.robots[from]

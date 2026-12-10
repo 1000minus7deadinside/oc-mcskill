@@ -281,6 +281,7 @@ local PC_PLAN = {
   { "crops_net/cn_tips.lua",   "cn_tips.lua" },
   { "crops_net/cn_pc.lua",     "cn_pc.lua" },
   { "ic2crops/crops_data.lua", "crops_data.lua" },
+  { "ic2auto/auto_plan.lua",   "auto_plan.lua" },
 }
 
 -- команда crops на роботе: пульт + все старые команды робота 9x9 (crops run, crops menu, ...)
@@ -363,10 +364,12 @@ end
 local function robotMain()
   print("Это РОБОТ: ставлю пульт робота в " .. HOME)
   local hasMax, hasCrops = fs.exists("/home/max/max.lua"), fs.exists("/home/crops/crops.lua")
-  if not hasMax and not hasCrops then
+  local hasAuto = fs.exists("/home/auto/auto.lua")
+  if not hasMax and not hasCrops and not hasAuto then
     print("")
     print("ВНИМАНИЕ: на роботе нет программы робота.")
-    print("Сначала поставь MAX 3x3 (install_ic2crops_max.lua) или 9x9 (install_ic2crops.lua).")
+    print("Сначала поставь MAX 3x3 (install_ic2crops_max.lua), 9x9 (install_ic2crops.lua)")
+    print("или АВТО 9x9 (install_ic2auto.lua).")
     if not askYN("Всё равно поставить пульт? (y/n): ") then return end
   end
   if not installPlan(ROBOT_PLAN) then return end
@@ -399,6 +402,7 @@ local function robotMain()
   print("  crops autostart off   — выключить автозапуск пульта")
   if hasCrops then print("  Старые команды 9x9 работают как раньше: crops menu, crops run, crops test ...") end
   if hasMax then print("  Программа MAX как раньше: max, max test ...") end
+  if hasAuto then print("  Программа АВТО 9x9 как раньше: auto, auto plan ...") end
   print("========================================")
 end
 
@@ -426,7 +430,8 @@ local function pcMain()
   print("========================================")
   print("Готово. Запуск:  crops")
   print("  Первый запуск: «Владелец, коснитесь экрана» — коснись, и ты владелец.")
-  print("  crops owner — сбросить владельца.")
+  print("  Главный владелец может добавить других: «ДОБАВИТЬ ВЛАДЕЛЬЦА» в главном меню.")
+  print("  crops owner — сбросить владельца (и всех совладельцев).")
   print("========================================")
 end
 
