@@ -14,7 +14,7 @@ L.STATE = L.DIR .. "/auto_state.dat"
 L.LOG = L.DIR .. "/auto.log"
 L.POS = L.DIR .. "/auto_pos.dat"
 L.MUT = L.DIR .. "/auto_mut.dat"
-L.VERSION = "1.0.0"
+L.VERSION = "1.0.1"
 L.TRAVEL = 2
 
 local function loadMod(name)
@@ -38,10 +38,47 @@ function L.need()
     return false, "нет компонентов: " .. table.concat(miss, ", ") ..
       " (inventory_controller = Улучшение «Контроллер инвентаря»; geolyzer = Геоанализатор в слоте улучшения)"
   end
-  L.R = require("robot")
-  L.IC = component.inventory_controller
+  -- Кэш описаний слотов. getStackInInternalSlot и select стоят 1 тик каждый — без кэша робот тратил на них
+  -- больше времени, чем на саму работу. Описание слота верно, пока не изменилось число предметов в нём
+  -- (robot.count — мгновенный вызов) и пока с выбранным слотом ничего не делали (взять в руку, бросить, поставить...).
+  local R0 = require("robot")
+  local R = setmetatable({}, { __index = R0 })
+  for _, n in ipairs({ "swing", "swingUp", "swingDown", "use", "useUp", "useDown", "place", "placeUp", "placeDown",
+    "drop", "dropUp", "dropDown", "suck", "suckUp", "suckDown", "transferTo" }) do
+    local f = R0[n]
+    if f then R[n] = function(a, ...)
+      local r = table.pack(f(a, ...))
+      L.touch(n == "transferTo" and a or nil)
+      return table.unpack(r, 1, r.n)
+    end end
+  end
+  R.select = function(slot)
+    if slot == nil then
+      if not L.selC then L.selC = R0.select() end
+      return L.selC
+    end
+    if slot == L.selC then return slot end
+    L.selC = R0.select(slot)
+    return L.selC
+  end
+  L.R = R
+  local IC0 = component.inventory_controller
+  local IC = setmetatable({}, { __index = IC0 })
+  for _, n in ipairs({ "suckFromSlot", "dropIntoSlot", "equip" }) do
+    local f = IC0[n]
+    if f then IC[n] = function(...) local r = table.pack(f(...)); L.touch(); return table.unpack(r, 1, r.n) end end
+  end
+  L.IC = IC
   L.GEO = component.geolyzer
+  L.invSize = nil
+  L.selC = nil
+  L.slotCache = {}
   return true
+end
+L.slotCache = {}
+function L.touch(extra)
+  if L.selC then L.slotCache[L.selC] = nil else L.slotCache = {} end
+  if extra then L.slotCache[extra] = nil end
 end
 
 ---------------------------------------------------------------- журнал / время
@@ -138,13 +175,16 @@ function L.isFluidName(n)
     or n:find("flowing") ~= nil or n:find("вода") ~= nil or n:find("лава") ~= nil
 end
 -- вид блока: air | fluid | crop (IC2 палка/растение) | farmland | soil (земля/трава) | plant (трава, цветы) | solid | hard (не ломается)
-function L.blockKind(name, hardness)
+-- soil — ТОЛЬКО то, что мотыга сразу делает пашней: обычная земля (metadata 0) и обычный дёрн.
+-- Каменистая земля (1), подзол (2), мицелий, «трава» других модов — это НЕ soil: робот их выкапывает и кладёт обычную землю.
+function L.blockKind(name, hardness, meta)
   local n = lower(name)
   if n == "" or n == "minecraft:air" or n:find("air$") then return "air" end
   if L.isFluidName(n) then return "fluid" end
   if L.isCropBlock(n) then return "crop" end
-  if n:find("farmland") then return "farmland" end
-  if n == "minecraft:dirt" or n == "minecraft:grass" or n:find("mycelium") then return "soil" end
+  if n == "minecraft:farmland" then return "farmland" end
+  if n == "minecraft:grass" then return "soil" end
+  if n == "minecraft:dirt" then return ((tonumber(meta) or 0) == 0) and "soil" or "solid" end
   if n:find("tallgrass") or n:find("double_plant") or n:find("flower") or n:find("sapling") or n:find("deadbush")
     or n:find("vine") or n:find("reeds") or n:find("snow_layer") or n:find("mushroom") or n:find("waterlily") or n:find("web") then return "plant" end
   if n:find("bedrock") or (hardness and hardness < 0) then return "hard" end
@@ -155,8 +195,9 @@ function L.analyze(side)
   local ok, r = pcall(L.GEO.analyze, side or sides.down)
   if not ok or type(r) ~= "table" then return { kind = "unknown", name = "?", err = tostring(r) } end
   local name = tostring(r.name or "")
-  local k = L.blockKind(name, tonumber(r.hardness))
-  return { kind = k, name = name, raw = r, hardness = tonumber(r.hardness) }
+  local meta = tonumber(r.metadata or r.meta)
+  local k = L.blockKind(name, tonumber(r.hardness), meta)
+  return { kind = k, name = name, raw = r, hardness = tonumber(r.hardness), meta = meta }
 end
 -- клетка под роботом (h=1): палка / растение / сорняк / воздух / другое. Никогда не падает.
 function L.scan(side)
@@ -213,8 +254,20 @@ function L.kindOf(st)
 end
 local TOOLS = { pickaxe = true, shovel = true, hoe = true, axe = true }
 L.TOOLS = TOOLS
-function L.size() return L.R.inventorySize() end
-function L.stack(slot) return L.IC.getStackInInternalSlot(slot) end
+function L.size()
+  if not L.invSize then L.invSize = L.R.inventorySize() end
+  return L.invSize
+end
+-- стак в слоте робота. robot.count — мгновенный вызов; описание стака кэшируется до следующего действия с инвентарём
+function L.stack(slot)
+  local n = L.R.count(slot)
+  if n == 0 then L.slotCache[slot] = nil; return nil end
+  local c = L.slotCache[slot]
+  if c and c.n == n then return c.st end
+  local st = L.IC.getStackInInternalSlot(slot)
+  L.slotCache[slot] = { n = n, st = st }
+  return st
+end
 function L.find(kind)
   for s = 1, L.size() do
     local st = L.stack(s)
@@ -352,7 +405,8 @@ function L.dig(side, what)
   local n = lower(what.name)
   local tool
   if what.kind == "plant" then tool = nil
-  elseif what.kind == "soil" or what.kind == "farmland" or n:find("sand") or n:find("gravel") or n:find("clay") or n:find("snow") or n:find("soul") then
+  elseif what.kind == "soil" or what.kind == "farmland" or n:find("sand") or n:find("gravel") or n:find("clay") or n:find("snow") or n:find("soul")
+    or n:find("dirt") or n:find("grass") or n:find("mycel") or n:find("podzol") then
     tool = L.findTool("shovel") or L.findTool("pickaxe")
     if not tool then return false, "need:shovel" end
   elseif n:find("log") or n:find("wood") or n:find("plank") or n:find("leaves") or n:find("fence") then
@@ -451,17 +505,19 @@ function L.placeStick()
   local slot = L.find("stick")
   if not slot then return false, "нет палок" end
   local s = L.scan()
-  if s.kind == "air" then
+  if s.kind == "unknown" then s = L.scan() end   -- геоанализатор иногда сбоит
+  if s.kind == "air" or s.kind == "unknown" then
     local prev = L.R.select()
     L.R.select(slot)
-    local ok, why = L.R.placeDown()
+    local ok, why = L.R.placeDown(sides.down)
     L.R.select(prev)
     return ok, why
   end
-  return L.withItem(slot, function() return L.R.useDown() end)
+  return L.withItem(slot, function() return L.R.useDown(sides.down) end)
 end
 function L.placeDouble()
   local s = L.scan()
+  if s.kind == "unknown" then s = L.scan() end   -- геоанализатор иногда сбоит
   if s.kind == "air" then
     local ok, why = L.placeStick()
     if not ok then return false, why end
@@ -474,9 +530,9 @@ end
 function L.applyItem(kind)
   local slot = L.find(kind)
   if not slot then return false end
-  return L.withItem(slot, function() return L.R.useDown() end)
+  return L.withItem(slot, function() return L.R.useDown(sides.down) end)
 end
-function L.plant(slot) return L.withItem(slot, function() return L.R.useDown() end) end
+function L.plant(slot) return L.withItem(slot, function() return L.R.useDown(sides.down) end) end
 function L.swing()
   local before = L.snapshot()
   L.R.swingDown()
@@ -491,17 +547,19 @@ function L.harvest()
   if not empty then return {} end
   L.R.select(empty)
   L.IC.equip()
-  L.R.useDown()
+  L.R.useDown(sides.down)
   L.unequipSafe(empty)
   L.R.select(prev)
   L.collect()
   return L.diff(before)
 end
--- вспахать: робот на h=2, под ним (h=1) воздух, ниже земля. Мотыга достаёт до земли (как посадка семян).
+-- вспахать: робот на h=2 (высота пути), под ним (h=1) воздух, ниже земля. Луч «use» OpenComputers проходит
+-- пустую клетку и достаёт до земли (так же сажаются семена). Робот НИКОГДА не встаёт прямо над пашней:
+-- твёрдый блок (робот) над пашней сразу превращает её в землю. Поэтому сразу после вспашки — палка.
 function L.till()
   local slot = L.findTool("hoe")
   if not slot then return false, "need:hoe" end
-  local ok = L.withItem(slot, function() return L.R.useDown() end)
+  local ok = L.withItem(slot, function() return L.R.useDown(sides.down) end)
   return ok and true or false
 end
 -- поставить блок из слота вниз
@@ -510,7 +568,7 @@ function L.placeFrom(kind)
   if not slot then return false, "need:" .. kind end
   local prev = L.R.select()
   L.R.select(slot)
-  local ok, why = L.R.placeDown()
+  local ok, why = L.R.placeDown(sides.down)
   L.R.select(prev)
   return ok, why
 end
@@ -520,6 +578,31 @@ function L.energyFrac() return computer.energy() / math.max(1, computer.maxEnerg
 
 ---------------------------------------------------------------- сундуки (сундук ПОД роботом)
 function L.chestSize() return L.IC.getInventorySize(sides.down) end
+-- все стаки сундука под роботом одним вызовом (getAllStacks), иначе по слоту. Возвращает { {slot=, st=} }, размер
+function L.chestStacks()
+  if L.IC.getAllStacks then
+    local ok, it = pcall(L.IC.getAllStacks, sides.down)
+    if ok and it then
+      local t, i = {}, 0
+      while i < 400 do
+        local ok2, st = pcall(it)
+        if not ok2 or st == nil then break end
+        i = i + 1
+        if type(st) == "table" and st.name then t[#t + 1] = { slot = i, st = st } end
+      end
+      if i > 0 then return t, i end
+    end
+  end
+  local n = L.chestSize()
+  if not n then return nil end
+  local t = {}
+  for cs = 1, n do
+    local st = L.IC.getStackInSlot(sides.down, cs)
+    if st then t[#t + 1] = { slot = cs, st = st } end
+    if cs % 16 == 0 then os.sleep(0) end
+  end
+  return t, n
+end
 function L.dumpTo(filter, onMoved)
   local n = L.chestSize()
   if not n then return 0, "под роботом нет сундука" end
@@ -551,23 +634,24 @@ function L.dropSlotTo(slot, freeList)
   return done
 end
 function L.freeChestSlots()
-  local n = L.chestSize()
+  local list, n = L.chestStacks()
   local t = {}
-  if not n then return t end
-  for cs = 1, n do
-    if L.IC.getStackInSlot(sides.down, cs) == nil then t[#t + 1] = cs end
-    if cs % 16 == 0 then os.sleep(0) end
-  end
+  if not list then return t end
+  local used = {}
+  for _, e in ipairs(list) do used[e.slot] = true end
+  for cs = 1, n do if not used[cs] then t[#t + 1] = cs end end
   return t
 end
 -- взять из сундука: filter(st, cs) -> сколько взять (число) / true (весь стак) / false
+-- L.lastList — что осталось в сундуке после взятия (для кэша сундуков)
 function L.takeFrom(filter, limit)
-  local n = L.chestSize()
-  if not n then return {}, "под роботом нет сундука" end
+  local list = L.chestStacks()
+  L.lastList = list
+  if not list then return {}, "под роботом нет сундука" end
   local got = {}
-  for cs = 1, n do
+  for _, e in ipairs(list) do
     if limit and #got >= limit then break end
-    local st = L.IC.getStackInSlot(sides.down, cs)
+    local st, cs = e.st, e.slot
     if st then
       local want = filter(st, cs)
       if want then
@@ -579,24 +663,21 @@ function L.takeFrom(filter, limit)
         L.R.select(free)
         if type(want) == "number" then L.IC.suckFromSlot(sides.down, cs, want) else L.IC.suckFromSlot(sides.down, cs) end
         L.R.select(prev)
-        for _, d in ipairs(L.diff(before)) do got[#got + 1] = { slot = d.slot, chestSlot = cs, st = st, n = d.add } end
+        local taken = 0
+        for _, d in ipairs(L.diff(before)) do got[#got + 1] = { slot = d.slot, chestSlot = cs, st = st, n = d.add }; taken = taken + d.add end
+        e.left = (st.size or 1) - taken
       end
     end
-    if cs % 8 == 0 then os.sleep(0) end
   end
+  local rest = {}
+  for _, e in ipairs(list) do
+    if e.left == nil then rest[#rest + 1] = e
+    elseif e.left > 0 then local c = {}; for k, v in pairs(e.st) do c[k] = v end; c.size = e.left; rest[#rest + 1] = { slot = e.slot, st = c } end
+  end
+  L.lastList = rest
   return got
 end
-function L.listChest()
-  local n = L.chestSize()
-  if not n then return nil end
-  local t = {}
-  for cs = 1, n do
-    local st = L.IC.getStackInSlot(sides.down, cs)
-    if st then t[#t + 1] = { slot = cs, st = st } end
-    if cs % 16 == 0 then os.sleep(0) end
-  end
-  return t
-end
+function L.listChest() return (L.chestStacks()) end
 
 ---------------------------------------------------------------- экран
 local BIG = {

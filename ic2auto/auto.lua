@@ -1,4 +1,4 @@
--- auto.lua : робот «АВТО 9x9» (OpenComputers 1.7.10, McSkill HiTech, IC2 Experimental). Версия 1.0.0
+-- auto.lua : робот «АВТО 9x9» (OpenComputers 1.7.10, McSkill HiTech, IC2 Experimental). Версия 1.0.1
 -- Делает всё сам: расчищает и строит поле 9x9 (земля, руда под грядкой, вспашка), выводит культуру по
 -- цепочке (например адский нарост -> хмель -> кофе), качает гены до 23/31/0-1 и кладёт топ-мешки в сундук 2.
 -- Запуск:  auto            — выбрать культуру и начать (или продолжить)
@@ -268,28 +268,62 @@ end
 -- на глубине (подготовка): заряд проверяем до спуска
 local function chargeLow() if L.energyFrac() < cfg.chargeBelow * 0.7 then chargeIfNeeded(true) end end
 
----------------------------------------------------------------- сундуки: взять
-local function takeKind(kind, want, pred)
-  local got0 = (L.TOOLS[kind] and 0) or L.count(kind)
-  local got = 0
-  for _, ch in ipairs({ "store", "supply" }) do
-    if got >= want then break end
-    L.goP(cfg.pos[ch])
-    if L.chestSize() then
-      L.takeFrom(function(s, cs)
-        if got >= want then return false end
-        if L.kindOf(s) ~= kind then return false end
-        if L.TOOLS[kind] and L.toolWorn(s) then return false end
-        if pred and not pred(s, cs) then return false end
-        local n = math.min(s.size or 1, want - got)
-        got = got + n
-        return n
-      end)
-    else
-      L.alert("nochest" .. ch, "Нет сундука " .. CHEST_RU[ch] .. " (x=" .. cfg.pos[ch][1] .. ", z=" .. cfg.pos[ch][2] .. ").", 600)
+---------------------------------------------------------------- сундуки: кэш и взять
+-- Кэш содержимого сундуков. Сундук 1 пополняет игрок — его робот перечитывает, когда сам рядом или когда
+-- чего-то не хватает. В сундук 4 «Запас» кладёт только робот — туда он едет, только если там точно есть нужное.
+local CC = {}
+local function noteChest(ch, list)
+  if not list then CC[ch] = nil; return end
+  local kinds = {}
+  for _, e in ipairs(list) do local k = L.kindOf(e.st); if k then kinds[k] = (kinds[k] or 0) + (e.st.size or 1) end end
+  CC[ch] = { at = L.now(), kinds = kinds, list = list }
+end
+local function fresh(ch) local c = CC[ch]; return c and L.now() - c.at < cfg.stockEvery and L.now() >= c.at end
+local function storeMayHave(kind)
+  if CC.store then return (CC.store.kinds[kind] or 0) > 0 end
+  return st.storeUsed == true
+end
+-- взять сразу несколько видов за одну поездку: list = { {kind=, want=, pred=, opt=} }.
+-- opt — «по желанию»: если сундук 1 недавно смотрели и этого там нет, ради него не ехать.
+local function fetch(list)
+  local have0, got = {}, {}
+  for _, e in ipairs(list) do if not L.TOOLS[e.kind] then have0[e.kind] = have0[e.kind] or L.count(e.kind) end end
+  local function left(e) return e.want - (got[e.kind] or 0) end
+  for _, ch in ipairs({ "supply", "store" }) do
+    local todo = {}
+    for _, e in ipairs(list) do
+      if left(e) > 0 then
+        if ch == "supply" then
+          if not (e.opt and fresh("supply") and (CC.supply.kinds[e.kind] or 0) == 0) then todo[#todo + 1] = e end
+        elseif storeMayHave(e.kind) then todo[#todo + 1] = e end
+      end
+    end
+    if #todo > 0 then
+      L.goP(cfg.pos[ch])
+      if L.chestSize() then
+        L.takeFrom(function(s, cs)
+          local k = L.kindOf(s)
+          for _, e in ipairs(todo) do
+            if e.kind == k and left(e) > 0 and not (L.TOOLS[k] and L.toolWorn(s)) and (not e.pred or e.pred(s, cs)) then
+              local n = math.min(s.size or 1, left(e))
+              got[k] = (got[k] or 0) + n
+              return n
+            end
+          end
+          return false
+        end)
+        noteChest(ch, L.lastList)
+      else
+        L.alert("nochest" .. ch, "Нет сундука " .. CHEST_RU[ch] .. " (x=" .. cfg.pos[ch][1] .. ", z=" .. cfg.pos[ch][2] .. ").", 600)
+      end
     end
   end
-  return L.TOOLS[kind] and got or (L.count(kind) - got0)
+  for k in pairs(have0) do got[k] = L.count(k) - have0[k] end
+  return got
+end
+local function takeKind(kind, want, pred, opt)
+  if want <= 0 then return 0 end
+  return fetch({ { kind = kind, want = want, pred = pred, opt = opt } })[kind] or 0
 end
 
 local function showNeed(text)
@@ -422,9 +456,10 @@ local function dumpAll(force)
       if not L.chestSize() then
         L.alert("nochest" .. ch, "Нет сундука " .. CHEST_RU[ch] .. ".", 300)
       else
-        if ch == "store" then storeBags(dest) end
+        if ch == "store" then storeBags(dest); st.storeUsed = true end
         L.dumpTo(function(s, slot) return dest[slot] == ch and not (ch == "store" and L.kindOf(s) == "bag") end,
           function(slot) if st.bags then st.bags[slot] = nil end end)
+        if ch == "store" then noteChest("store", L.listChest()) end
         local left = false
         local nd, na = plan_dest()
         for slot in pairs(over) do if nd[slot] == "store" then nd[slot] = "trash"; na.trash = (na.trash or 0) + 1 end end
@@ -491,9 +526,15 @@ local function scanStock()
     if id ~= S or n >= cfg.stepParents or id == target() then add(id, n) end
   end
   st.store = st.store or {}
-  for _, ch in ipairs({ "store", "supply" }) do
-    L.goP(cfg.pos[ch])
-    local list = L.listChest()
+  for _, ch in ipairs({ "supply", "store" }) do
+    local list
+    if ch == "store" and CC.store then list = CC.store.list
+    elseif ch == "store" and not st.storeUsed then list = {}          -- в «Запас» робот ещё ничего не клал
+    else
+      L.goP(cfg.pos[ch])
+      list = L.listChest()
+      noteChest(ch, list)
+    end
     if list then
       local seen = {}
       for _, e in ipairs(list) do
@@ -563,7 +604,7 @@ local function computeLayers()
   local req = PL.ORE[t] and ("ore:" .. t) or nil
   local opt
   for _, o in ipairs((st.plan and st.plan.ores) or {}) do if o ~= t then opt = "ore:" .. o; break end end
-  if opt and have(opt) == 0 then takeKind(opt, 64) end
+  if opt and have(opt) == 0 then takeKind(opt, 64, nil, true) end
   if opt and have(opt) == 0 then opt = nil end
   if req then layers[-1] = req; if opt then layers[-2] = opt end
   elseif opt then layers[-1] = opt end
@@ -573,7 +614,7 @@ local function computeLayers()
   if opt then L.log("Есть " .. kindRu(opt) .. " — положу её слоем ниже (для промежуточного вида).") end
 end
 local function blockMatches(a, want)
-  if want == "soil" then return a.kind == "soil" or a.kind == "farmland" end
+  if want == "soil" then return a.kind == "soil" or a.kind == "farmland" end   -- soil = только обычная земля/дёрн (см. L.blockKind)
   if want == nil then return a.kind ~= "air" and a.kind ~= "fluid" end
   return L.kindOf({ name = a.name, label = "" }) == want
 end
@@ -663,22 +704,31 @@ local function oldCrop(c, s)
     if s2.kind ~= "crop" and s2.kind ~= "weed" and s2.kind ~= "stick" then break end
   end
 end
--- одна клетка: робот над ней на h=2. Возвращает "ok" | "skip", причина | "need", вид
-local function prepCell(c)
-  local function needOf(why)
-    why = tostring(why)
-    if why:sub(1, 5) == "need:" then return "need", why:sub(6) end
-    return nil
-  end
-  -- 1. над путём робота
+local function needOf(why)
+  why = tostring(why)
+  if why:sub(1, 5) == "need:" then return "need", why:sub(6) end
+  return nil
+end
+local function layersSig() return (st.layers[-1] or "") .. (st.layers[-2] or "") end
+local function deepOf() return st.layers[-2] and -2 or (st.layers[-1] and -1 or 0) end
+-- руда под клеткой нужна и ещё не положена — к этой клетке придётся спускаться
+local function oreToDo(c) return deepOf() < 0 and (st.prep.ore or {})[c.key] ~= layersSig() end
+
+-- ПРОХОД 1 — расчистка. Робот на высоте пути (h=2) над клеткой: убрать всё на уровне палок (h=1) и над путём (h=3).
+-- Ничего не ставит. Возвращает "ok" | "skip", причина | "need", вид | "again", причина
+local function clearCell(c)
   if cfg.clearAbove >= 3 then
     local ok, why = digUpLoop()
     if not ok and needOf(why) then return needOf(why) end
   end
-  -- 2. уровень палок (h=1)
   local s = L.scan()
-  if s.kind == "crop" or s.kind == "weed" or s.kind == "stick" then oldCrop(c, s); s = L.scan() end
   if s.kind == "unknown" then return "again", "геоанализатор не ответил" end
+  if s.kind == "crop" or s.kind == "weed" then oldCrop(c, s); s = L.scan() end
+  -- пустая палка на старом поле: под ней точно пашня — оставить (если не нужна руда под клеткой)
+  if s.kind == "stick" then
+    if not oreToDo(c) then return "ok" end
+    oldCrop(c, s); s = L.scan()
+  end
   if s.kind == "other" then
     if s.bk == "fluid" then return "skip", "вода/жидкость на уровне палок — не трогаю" end
     if s.bk == "hard" then return "skip", "неразрушимый блок " .. tostring(s.block) end
@@ -689,16 +739,46 @@ local function prepCell(c)
       return "skip", "не сломать блок над грядкой (" .. tostring(why) .. ")"
     end
   end
-  if L.analyze(sides.down).kind ~= "air" then
+  return "ok"
+end
+
+-- вспахать с высоты пути и СРАЗУ поставить палку. Палка IC2 ставится только на пашню — значит, если она встала,
+-- под ней точно пашня. Робот при этом над пашней не стоит (между ними клетка палки).
+local function tillAndStick()
+  if not L.findTool("hoe") then return false, "need:hoe" end
+  if not L.find("stick") then return false, "need:stick" end
+  L.till()
+  local ok = L.placeStick()
+  if ok then return true end
+  return false
+end
+
+-- ПРОХОД 2 — грядка. Робот на h=2 над расчищенной клеткой.
+local function groundCell(c)
+  local s = L.scan()
+  if s.kind == "unknown" then return "again", "геоанализатор не ответил" end
+  if (s.kind == "stick" or s.kind == "crop") and not oreToDo(c) then return "ok" end
+  if s.kind ~= "air" then
     local ok, why = digDownLoop()
-    if not ok then return "skip", "не расчистить место для палки (" .. tostring(why) .. ")" end
+    if not ok then
+      if needOf(why) then return needOf(why) end
+      return "skip", "не расчистить место для палки (" .. tostring(why) .. ")"
+    end
   end
-  -- 3. спуск и грядка (и руда под ней)
-  local deep = st.layers[-2] and -2 or (st.layers[-1] and -1 or 0)
   st.prep.ore = st.prep.ore or {}
+  if not oreToDo(c) then
+    -- обычная клетка: сначала просто вспахать сверху (дёрн/земля), спускаться не нужно
+    local ok, why = tillAndStick()
+    if ok then return "ok" end
+    if needOf(why) then return needOf(why) end
+  end
+  -- нужен спуск: под клеткой не та земля (камень, песок, подзол, мицелий, яма...) или нужна руда.
+  -- Над клеткой сейчас НЕ пашня (палка не встала), так что спускаться можно.
+  if not L.find("stick") then return "need", "stick" end
+  if not L.findTool("hoe") then return "need", "hoe" end
   local okd = L.step("d")
   if not okd then return "skip", "не спуститься к грядке" end
-  local ok, why = fixLevel(0, deep, st.prep.ore[c.key] == (st.layers[-1] or "") .. (st.layers[-2] or ""))
+  local ok, why = fixLevel(0, deepOf(), not oreToDo(c))
   L.toH(2)
   if not ok then
     if needOf(why) then return needOf(why) end
@@ -706,51 +786,56 @@ local function prepCell(c)
     if why == "hole" then return "skip", "глубокая яма/пустота под клеткой" end
     return "skip", "не получилось (" .. tostring(why) .. ")"
   end
-  if deep < 0 then st.prep.ore[c.key] = (st.layers[-1] or "") .. (st.layers[-2] or "") end
-  -- 4. вспашка (с h=2 мотыга достаёт до земли через пустую клетку палки) и проверка
-  if why ~= "farmland" then
-    for try = 1, 2 do
-      local okT, w2 = L.till()
-      if not okT and w2 == "need:hoe" then return "need", "hoe" end
-      L.step("d")
-      local a = L.analyze(sides.down)
-      L.toH(2)
-      if a.kind == "farmland" then break end
-      if try == 2 then return "skip", "земля не вспахивается (" .. tostring(a.name) .. ")" end
-    end
-  end
-  return "ok"
+  if deepOf() < 0 then st.prep.ore[c.key] = layersSig() end
+  local ok2, why2 = tillAndStick()
+  if ok2 then return "ok" end
+  if needOf(why2) then return needOf(why2) end
+  local a = L.analyze(sides.down)
+  return "skip", "земля не вспахивается (" .. tostring(a.name) .. ")"
 end
-local function prepare()
-  st.prep = st.prep or {}
-  st.prep.cells = st.prep.cells or {}
-  st.skip = st.skip or {}
-  if not st.layers then computeLayers() end
-  if not st.prep.started then st.prep.started = L.now(); L.log("ЭТАП: ПОДГОТОВКА ПОЛЯ 9x9 (расчистка, земля, " .. (next(st.layers) and "руда, " or "") .. "вспашка).") end
-  ensure("pickaxe", 1, 1)
-  ensure("hoe", 1, 1)
-  if not L.findTool("shovel") then takeKind("shovel", 1) end
+-- одна клетка целиком (починка во время выращивания): расчистить, потом грядка
+local function prepCell(c)
+  local r, w = clearCell(c)
+  if r ~= "ok" then return r, w end
+  return groundCell(c)
+end
+
+-- всё для подготовки — одной поездкой к сундуку 1 (и к 4, только если там это есть)
+local function prepFetch()
+  local list = {}
+  local function add(kind, want, opt)
+    local n = want - have(kind)
+    if n > 0 then list[#list + 1] = { kind = kind, want = n, opt = opt } end
+  end
+  add("pickaxe", 1); add("hoe", 1); add("shovel", 1, true)
+  add("stick", 96)                                   -- палка на каждую грядку сразу после вспашки
+  add("dirt", math.min(64, cfg.dirtKeep), true)      -- для ям; выкопанная земля тоже идёт в дело
+  if st.layersReq then add(st.layersReq, 64) end
+  if st.layers[-2] and not st.noOpt then add(st.layers[-2], 64, true) end
+  if #list > 0 then fetch(list) end
+end
+
+-- проход по всем клеткам змейкой; fn(c) -> "ok" | "skip" | "need" | "again"
+local function prepPass(done, fn)
   local all = L.buildField(cfg, {}).allRoute
   local tries = {}
   local i = 1
   while i <= #all do
     local c = all[i]
-    if st.prep.cells[c.key] or st.skip[c.key] then i = i + 1
+    if done[c.key] or st.skip[c.key] then i = i + 1
     else
       checkStop()
       chargeIfNeeded()
-      if L.freeSlots() < 5 then dump(true) end
-      if st.layersReq and have(st.layersReq) < 1 then ensure(st.layersReq, 1, 64) end
-      if st.layers[-2] and have(st.layers[-2]) < 1 and not st.noOpt then
+      if L.freeSlots() < 4 then dump(true) end
+      if st.layersReq and have(st.layersReq) < 1 and oreToDo(c) then ensure(st.layersReq, 1, 64) end
+      if st.layers[-2] and have(st.layers[-2]) < 1 and not st.noOpt and oreToDo(c) then
         if takeKind(st.layers[-2], 64) < 1 then st.noOpt = true end   -- необязательная руда кончилась — дальше без неё
       end
-      if have("dirt") < 2 then takeKind("dirt", cfg.dirtKeep) end
       L.go(c.x, c.z)
-      local r, why = prepCell(c)
+      local r, why = fn(c)
       if L.pos.h ~= L.TRAVEL then L.toH(L.TRAVEL) end
       if r == "ok" then
-        st.prep.cells[c.key] = true
-        st.prep.n = (st.prep.n or 0) + 1
+        done[c.key] = true
         i = i + 1
       elseif r == "skip" then
         st.skip[c.key] = why
@@ -764,11 +849,33 @@ local function prepare()
       elseif r == "need" then
         tries[c.key] = (tries[c.key] or 0) + 1
         if tries[c.key] > 6 then st.skip[c.key] = "не хватило " .. kindRu(why); i = i + 1
-        else ensure(why, 1, (why == "dirt") and cfg.dirtKeep or ((why:sub(1, 4) == "ore:") and 64 or 1)) end
+        else ensure(why, 1, (why == "dirt") and cfg.dirtKeep or ((why:sub(1, 4) == "ore:") and 64 or ((why == "stick") and 96 or 1))) end
       end
-      save()
+      if i % 9 == 0 or deepOf() < 0 then save() end   -- руда: запомнить сразу (после сбоя питания не перекапывать)
     end
   end
+  save()
+end
+
+local function prepare()
+  st.prep = st.prep or {}
+  st.prep.cells = st.prep.cells or {}
+  st.prep.clr = st.prep.clr or {}
+  st.prep.ore = st.prep.ore or {}
+  st.skip = st.skip or {}
+  if not st.layers then computeLayers() end
+  if not st.prep.started then st.prep.started = L.now(); L.log("ЭТАП: ПОДГОТОВКА ПОЛЯ 9x9: сначала расчистка всего поля, потом земля, " .. (next(st.layers) and "руда, " or "") .. "вспашка и палки.") end
+  prepFetch()
+  ensure("pickaxe", 1, 1)
+  ensure("hoe", 1, 1)
+  if not st.prep.cleared then
+    L.log("ПОДГОТОВКА 1/2: расчищаю всё поле — трава, цветы, камни, старые растения — от земли до высоты робота.")
+    prepPass(st.prep.clr, clearCell)
+    st.prep.cleared = true
+    save()
+  end
+  L.log("ПОДГОТОВКА 2/2: земля, " .. (next(st.layers) and "руда под грядкой, " or "") .. "вспашка и сразу палка на каждую грядку.")
+  prepPass(st.prep.cells, groundCell)
   st.prep.done = true
   st.prep.doneAt = L.now()
   rebuildField()
@@ -783,14 +890,16 @@ end
 ---------------------------------------------------------------- ВЫРАЩИВАНИЕ: снабжение
 local function restock()
   if L.count("stick") < 4 then ensure("stick", 4, 192) end
-  if L.count("stick") < cfg.sticksMin then takeKind("stick", 192 - L.count("stick")) end
+  local list = {}
+  if L.count("stick") < cfg.sticksMin then list[#list + 1] = { kind = "stick", want = 192 - L.count("stick"), opt = true } end
   local due = not st.lastRestock or L.now() - st.lastRestock > 600 or L.now() < st.lastRestock
   if due then
     st.lastRestock = L.now()
-    if cfg.useWeedEx and L.count("weedex") == 0 then takeKind("weedex", 1) end
-    if L.count("fert") < 8 then takeKind("fert", 64 - L.count("fert")) end
-    if L.count("hydr") == 0 then takeKind("hydr", 1) end
+    if cfg.useWeedEx and L.count("weedex") == 0 then list[#list + 1] = { kind = "weedex", want = 1, opt = true } end
+    if L.count("fert") < 8 then list[#list + 1] = { kind = "fert", want = 64 - L.count("fert"), opt = true } end
+    if L.count("hydr") == 0 then list[#list + 1] = { kind = "hydr", want = 1, opt = true } end
   end
+  if #list > 0 then fetch(list) end
 end
 local function fetchSeeds(limit)
   st.plantables = st.plantables or {}
@@ -799,8 +908,26 @@ local function fetchSeeds(limit)
   local S, cs = stepTarget(), curStep()
   local function want(id) return id ~= nil and (id == S or (cs.from ~= nil and id == cs.from and sub() == "discover")) end
   local got = 0
+  local function idIn(ch, e)
+    local s = e.st
+    if L.kindOf(s) == "bag" then
+      local id
+      if ch == "store" then local r = st.store[e.slot]; if r and r.label == s.label then id = r.id end end
+      id = id or D.idFromLabel(s.label)
+      return (id == nil and ch == "supply") or want(id)
+    end
+    return want(seedSpecies(s))
+  end
+  local function worth(ch)
+    local c = CC[ch]
+    if ch == "store" and not c then return st.storeUsed == true end
+    if ch == "supply" and not fresh("supply") then return true end
+    for _, e in ipairs(c.list or {}) do if idIn(ch, e) then return true end end
+    return false
+  end
   for _, ch in ipairs({ "store", "supply" }) do
     if got >= limit then break end
+    if not worth(ch) then goto nextChest end
     L.goP(cfg.pos[ch])
     if L.chestSize() then
       local res = L.takeFrom(function(s, slot)
@@ -827,8 +954,10 @@ local function fetchSeeds(limit)
           st.plantables[g.slot] = s.name
         end
       end
+      noteChest(ch, L.lastList)
       if #res > 0 then L.log("Взял семена из сундука " .. CHEST_RU[ch] .. ": " .. #res .. " стак.") end
     end
+    ::nextChest::
   end
   save()
   return got
@@ -863,11 +992,37 @@ local function repairCell(c, why)
   end
   return r == "ok"
 end
+-- пашня пропала (стала землёй): чаще всего — нет воды в 4 блоках от клетки
+local function noteRevert(c)
+  st.revert = st.revert or {}
+  local n = (st.revert[c.key] or 0) + 1
+  st.revert[c.key] = n
+  L.log("Пашня в " .. c.key .. " снова стала землёй (" .. n .. "-й раз) — вспахиваю заново.")
+  local any, dry = 0, 0
+  for _, v in pairs(st.revert) do any = any + 1; if v >= 2 then dry = dry + 1 end end
+  if n >= 2 or any >= 5 then
+    L.alert("dry", "Пашня пропадает — проверь воду вокруг поля: вода должна быть не дальше 4 блоков от каждой грядки (клетка " .. c.key .. ").", 600)
+  end
+  if n >= 2 then
+    if dry <= 4 and any < 10 then
+      -- одна-две сухие клетки (например центр далеко от воды): не тратить на них семена
+      st.skip = st.skip or {}
+      st.skip[c.key] = "пашня высыхает (до воды больше 4 блоков)"
+      L.log("!! Пашня пропадает — проверь воду вокруг поля. Клетка " .. c.key .. " сухая — больше её не трогаю.")
+      st.cells[c.key] = nil
+      rebuildField()
+      return true
+    end
+  end
+  return false
+end
 local function stickHere(c)
   local ok, why = L.placeStick()
   if ok then return true end
-  if L.find("stick") then
-    L.till()   -- грядка могла высохнуть и стать землёй
+  if L.find("stick") and L.scan().kind == "air" then
+    -- палка не встала: пашня стала землёй (высохла). Вспахать сверху и сразу палку
+    if noteRevert(c) then return false, "сухая клетка" end
+    L.till()
     ok = L.placeStick()
     if ok then return true end
     if repairCell(c, "палка не ставится") then return L.placeStick() end
@@ -999,7 +1154,8 @@ end
 local function newDouble(c)
   local r = rec(c)
   local ok = L.placeDouble()
-  if not ok and L.scan().kind == "air" and L.find("stick") then
+  if not ok and L.scan().kind == "air" and L.scan().kind == "air" and L.find("stick") then
+    if noteRevert(c) then return false end
     L.till(); ok = L.placeDouble()
   end
   r.placed, r.double, r.child, r.lastEx, r.mut = L.now(), ok and true or nil, nil, nil, nil
@@ -1059,7 +1215,10 @@ local function fullX(c, s)
     return
   end
   if s.kind == "stick" then
-    if not r.double then L.placeStick(); r.double = true; r.placed = L.now() end
+    if not r.double then
+      if nb < 2 then return end                 -- палка с подготовки поля: крест — когда рядом будут 2 родителя
+      L.placeStick(); r.double = true; r.placed = L.now()
+    end
     weedex(c, r, s)
     return
   end
@@ -1384,6 +1543,21 @@ local function init()
   cfg = loadCfg()
   st = L.loadState()
   st.cells = st.cells or {}; st.bags = st.bags or {}; st.stat = st.stat or {}; st.store = st.store or {}
+  -- обновление с 1.0.0: там пашня пропадала (робот вставал прямо над ней), клетки записались как «не вспахивается».
+  -- Такие пропуски забыть и подготовить поле заново (руда, которую уже положили, не перекладывается).
+  if st.job and tostring(st.version or "1.0.0") < "1.0.1" then
+    local n = 0
+    for k, why in pairs(st.skip or {}) do
+      if tostring(why):find("не вспахивается") or tostring(why):find("не спуститься") then st.skip[k] = nil; n = n + 1 end
+    end
+    if n > 0 or (st.prep and not st.prep.done) then
+      st.prep = { started = st.prep and st.prep.started, ore = st.prep and st.prep.ore }
+      if st.job.phase == "breed" then st.job.phase = "prep" end
+      st.upgraded = n
+    end
+  end
+  -- с 1.0.0: если в «Запасе» уже что-то есть (записи о мешках) — робот знает, что туда стоит заглядывать
+  if st.storeUsed == nil and (next(st.store) ~= nil or (st.prep and st.prep.done)) then st.storeUsed = true end
   if not L.loadPos() and type(st.pos) == "table" then
     L.pos.x, L.pos.z, L.pos.f, L.pos.h = tonumber(st.pos[1]) or 0, tonumber(st.pos[2]) or 0, tonumber(st.pos[3]) or 0, tonumber(st.pos[4]) or 2
   end
@@ -1402,6 +1576,10 @@ local function runLoop()
     st.running = true
     save()
     L.log("АВТО 9x9 v" .. VERSION .. ": " .. short(target()) .. ", этап: " .. tostring(L.phaseOf(st)))
+    if st.upgraded then
+      L.log("Обновление до " .. VERSION .. ": поле подготовлю заново (в 1.0.0 пашня пропадала). Сначала расчистка, потом грядки.")
+      st.upgraded = nil
+    end
     if not st.plan then
       scanStock()
       if not replan(true) then

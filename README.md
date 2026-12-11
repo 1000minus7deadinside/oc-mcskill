@@ -158,6 +158,8 @@ wget -f https://raw.githubusercontent.com/1000minus7deadinside/oc-mcskill/main/i
 wget -f https://raw.githubusercontent.com/1000minus7deadinside/oc-mcskill/main/install_ic2auto.lua /tmp/a.lua && /tmp/a.lua
 ```
 
+Версия 1.0.1: пашня больше не пропадает (робот не встаёт над ней, палка — сразу после вспашки), сначала расчистка всего поля, потом грядки, на старте — одна поездка к сундуку 1, всё заметно быстрее. Воду ставь до запуска.
+
 Потом на роботе: `auto plan coffee` (план и что положить), `auto` (запуск). Пульт на ПК — раздел 6. Схема и подробности — [ic2auto/README.md](ic2auto/README.md).
 
 ---
