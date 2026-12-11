@@ -24,7 +24,7 @@ L.oreMetal = PL.ORE
 
 ---------------------------------------------------------------- настройки
 local cfg
-local DEFPOS = { home = { 0, 0 }, supply = { 0, 1 }, output = { 0, 2 }, trash = { 0, 3 }, store = { 0, 4 } }
+local DEFPOS = { home = { 0, 0 }, supply = { 0, 1 }, output = { 0, 2 }, trash = { 0, 3 }, store = { 0, 4 }, side = { 0, 5 } }
 local function loadCfg()
   local c = {}
   if type(FARM_CFG) == "table" then for k, v in pairs(FARM_CFG) do c[k] = v end end
@@ -33,7 +33,8 @@ local function loadCfg()
   local def = { fieldSize = 9, goalGrowth = 23, goalGain = 31, maxResistance = 1, goalParents = 2, topBags = 3,
     topWait = 180, stepParents = 6, storeKeep = 8, keepAncestors = 12, reserveBags = 4, mutWait = 20, mutBags = 4, clearAbove = 3, dirtKeep = 128,
     maxFill = 3, chargeBelow = 0.3, lapPause = 15, sticksMin = 48, useWeedEx = true, fertilizeBelow = 40,
-    hydrateBelow = 60, matureTimeout = 45, stockEvery = 300, needWait = 30, blockWait = 120, chestWait = 30 }
+    hydrateBelow = 60, matureTimeout = 45, stockEvery = 300, needWait = 30, blockWait = 120, chestWait = 30,
+    sideKeep = 16 }   -- sideKeep: сколько мешков одного побочного вида класть в сундук 5 (дальше — в мусор, но в списке считаются)
   for k, v in pairs(def) do if c[k] == nil then c[k] = v end end
   c.goalGrowth = math.min(23, tonumber(c.goalGrowth) or 23)
   c.clearAbove = math.max(2, math.min(4, math.floor(tonumber(c.clearAbove) or 3)))
@@ -225,9 +226,29 @@ local function addMut(id, s, nBags)
   st.mutN = #m.l
   if first then
     L.log(string.format("*** НАМУТИЛОСЬ: %s  %s/%s/%s — мешков %d -> сундук %s", short(id), tostring(s and s.gr), tostring(s and s.ga),
-      tostring(s and s.re), nBags or 0, inPlan(id) and "4 «Запас» (нужен по плану)" or "2 «Готовые семена»"))
+      tostring(s and s.re), nBags or 0, inPlan(id) and "4 «Запас» (нужен по плану)" or "5 «Побочные семена»"))
   end
   return e
+end
+-- ПОБОЧНЫЕ СЕМЕНА: вид не тот, что выводим (и не нужен по плану) — не в мусор, а в сундук 5 «Побочные семена»
+local function sideInfo(s)
+  st.sideIn = st.sideIn or {}
+  if (st.sideIn[s.id] or 0) >= cfg.sideKeep then return { junk = true, sideTr = s.id } end
+  return { id = s.id, gr = s.gr, ga = s.ga, re = s.re, side = true }
+end
+local function sideNote(s, slots, info)
+  if not (info and (info.side or info.sideTr)) then return end
+  local n = #(slots or {})
+  st.sideIn = st.sideIn or {}
+  if info.side then st.sideIn[s.id] = (st.sideIn[s.id] or 0) + n end
+  if n > 0 then L.log("Побочные семена: " .. short(s.id) .. " " .. tostring(s.gr) .. "/" .. tostring(s.ga) .. "/" .. tostring(s.re) .. " — мешков " .. n ..
+    (info.side and " -> сундук 5 «Побочные семена»" or " (этого вида в сундуке 5 уже " .. cfg.sideKeep .. " — в мусор)")) end
+  if FARM_SIDE then pcall(FARM_SIDE, { id = s.id, ru = short(s.id), gr = s.gr, ga = s.ga, re = s.re, n = n, ch = info.side and 5 or 3 }) end
+end
+-- не нужен по плану: побочный (не цель, не сорняк, гены видны) — в сундук 5; иначе в мусор
+local function spareInfo(s)
+  if s and s.id and s.id ~= "weed" and s.id ~= target() and s.gr then return sideInfo(s) end
+  return { junk = true }
 end
 local function mutBagsSoFar(id)
   for _, x in ipairs(mutList().l) do if x.id == tostring(id) and x.tg == target() then return x.n or 0 end end
@@ -235,7 +256,7 @@ local function mutBagsSoFar(id)
 end
 
 ---------------------------------------------------------------- названия
-local CHEST_RU = { supply = "1 «Всё для робота»", output = "2 «Готовые семена»", trash = "3 «Мусор»", store = "4 «Запас»" }
+local CHEST_RU = { supply = "1 «Всё для робота»", output = "2 «Готовые семена»", trash = "3 «Мусор»", store = "4 «Запас»", side = "5 «Побочные семена»" }
 local function kindRu(k)
   local T = { stick = "палки для культур (Crop Sticks)", dirt = "земля (Dirt)", hoe = "мотыга", shovel = "лопата",
     pickaxe = "кирка", axe = "топор", weedex = "Weed-EX", fert = "удобрение (Fertilizer)", hydr = "гидратирующие ячейки",
@@ -384,6 +405,7 @@ local function destOf(s, slot, acc)
     local b = st.bags and st.bags[slot]
     if not b then return "store" end
     if b.out then return "output" end
+    if b.side then return st.sideMissing and "store" or "side" end   -- нет сундука 5 — в 4 «Запас»
     if b.junk then return "trash" end
     if b.store then
       local id = b.id or "?"
@@ -448,15 +470,22 @@ end
 local function dumpAll(force)
   bags()
   local dest, any = plan_dest()
-  local nOut = (any.output or 0) + (any.store or 0) + (any.trash or 0)
+  local nOut = (any.output or 0) + (any.store or 0) + (any.trash or 0) + (any.side or 0)
   if not force and nOut < 6 and L.freeSlots() > 4 then return end
   local over = {}
-  for _, ch in ipairs({ "output", "store", "trash" }) do
+  for _, ch in ipairs({ "output", "side", "store", "trash" }) do
     if (any[ch] or 0) > 0 then
       L.goP(cfg.pos[ch])
       if not L.chestSize() then
-        L.alert("nochest" .. ch, "Нет сундука " .. CHEST_RU[ch] .. ".", 300)
+        if ch == "side" then
+          st.sideMissing = true
+          L.alert("nochestside", "Нет сундука 5 «Побочные семена» (справа после сундука 4) — побочные семена кладу в сундук 4 «Запас».", 900)
+          dest, any = plan_dest()
+        else
+          L.alert("nochest" .. ch, "Нет сундука " .. CHEST_RU[ch] .. ".", 300)
+        end
       else
+        if ch == "side" and st.sideMissing then st.sideMissing = nil; dest, any = plan_dest() end
         if ch == "store" then storeBags(dest); st.storeUsed = true end
         L.dumpTo(function(s, slot) return dest[slot] == ch and not (ch == "store" and L.kindOf(s) == "bag") end,
           function(slot) if st.bags then st.bags[slot] = nil end end)
@@ -469,6 +498,9 @@ local function dumpAll(force)
           -- «Запас» полон: лишнее — в мусор (робот не встаёт из-за запаса)
           L.alert("fullstore", "Сундук 4 «Запас» полон — лишнее кладу в сундук 3 «Мусор». Освободи сундук 4.", 900)
           for slot, d in pairs(nd) do if d == "store" then nd[slot] = "trash"; over[slot] = true; na.trash = (na.trash or 0) + 1 end end
+        elseif left and ch == "side" then
+          L.alert("fullside", "Сундук 5 «Побочные семена» полон — побочные семена кладу в сундук 4 «Запас». Освободи сундук 5.", 900)
+          for slot, d in pairs(nd) do if d == "side" then nd[slot] = "store"; na.store = (na.store or 0) + 1; if st.bags[slot] then st.bags[slot].side = nil; st.bags[slot].store = true end end end
         elseif left and ch == "trash" then
           -- «Мусор» полон: выбросить мусор на землю у сундука 3 (сам исчезнет через 5 минут), работу не стопорить
           L.alert("fulltrash", "Сундук 3 «Мусор» полон — мусор выбрасываю на землю (исчезнет сам). Совет: поставь на место сундука 3 мусорку (Trash Can).", 1800)
@@ -495,7 +527,7 @@ local function dump(force)
   while L.freeSlots() < 2 do
     -- всё, что осталось, робот «держит»: лишние запасные мешки — в «Запас» (или мусор)
     local _, any = plan_dest()
-    if (any.output or 0) + (any.store or 0) + (any.trash or 0) == 0 then
+    if (any.output or 0) + (any.store or 0) + (any.trash or 0) + (any.side or 0) == 0 then
       local list = {}
       for slot, b in pairs(bags()) do if (isSpare(b) or b.cand) and not b.top then list[#list + 1] = { slot = slot, sc = bagScore(b) } end end
       table.sort(list, function(a, b) return a.sc < b.sc end)
@@ -912,7 +944,8 @@ local function replaceParent(slot, newScore, back)
   if s.kind == "crop" or s.kind == "weed" then
     local r = st.cells[dest.key] or {}
     local keep = s.kind == "crop" and s.id and (inPlan(s.id) or s.id == r.id) and s.id ~= "weed"
-    newBagsFrom(L.swing(), keep and { id = s.id, gr = s.gr, ga = s.ga, re = s.re, store = true } or { junk = true })
+    local info = keep and { id = s.id, gr = s.gr, ga = s.ga, re = s.re, store = true } or (s.kind == "crop" and spareInfo(s)) or { junk = true }
+    sideNote(s, newBagsFrom(L.swing(), info), info)
     s = L.scan()
   end
   clearRec(dest)
@@ -1024,7 +1057,8 @@ local function fullP(c, s)
   if s.kind == "crop" and s.id then
     if not allowedParent(s.id) then
       L.log("Убираю " .. short(s.id) .. " из " .. c.key .. " (сейчас не нужен).")
-      newBagsFrom(L.swing(), inPlan(s.id) and { id = s.id, gr = s.gr, ga = s.ga, re = s.re, store = true } or { junk = true })
+      local info = inPlan(s.id) and { id = s.id, gr = s.gr, ga = s.ga, re = s.re, store = true } or spareInfo(s)
+      sideNote(s, newBagsFrom(L.swing(), info), info)
       clearRec(c); save(); return
     end
     r.id, r.gr, r.ga, r.re, r.size = s.id, s.gr, s.ga, s.re, s.size
@@ -1064,7 +1098,7 @@ local function fullX(c, s)
   st.stat.children = (st.stat.children or 0) + 1
   local function discard(info)
     st.stat.removed = (st.stat.removed or 0) + 1
-    newBagsFrom(L.swing(), info or { junk = true })
+    sideNote(s, newBagsFrom(L.swing(), info or { junk = true }), info)
     r.child, r.mut = nil, nil
     if nb >= 2 then newDouble(c) else r.double = nil end
   end
@@ -1073,7 +1107,7 @@ local function fullX(c, s)
     local onField = false
     for _, p in ipairs(parentsList()) do if p.r.id == s.id then onField = true; break end end
     if (cs.from and s.id == cs.from) or onField or isAncestor(s.id) then
-      return discard(inPlan(s.id) and { id = s.id, gr = s.gr, ga = s.ga, re = s.re, store = true } or nil)
+      return discard(inPlan(s.id) and { id = s.id, gr = s.gr, ga = s.ga, re = s.re, store = true } or spareInfo(s))
     end
     -- другой вид: «намутилось». Дать дозреть (mutWait), снять мешки
     r.mut = r.mut or { at = L.now(), id = s.id }
@@ -1084,10 +1118,12 @@ local function fullX(c, s)
       care(s); return
     end
     local keep = inPlan(s.id)
-    local many = not keep and mutBagsSoFar(s.id) >= cfg.mutBags   -- этого вида уже хватает в сундуке 2
-    local slots = pickSeeds({ id = s.id, gr = s.gr, ga = s.ga, re = s.re, out = (not keep and not many) or nil,
-      store = keep or nil, junk = many or nil, mut = true })
-    addMut(s.id, s, many and 0 or #slots)
+    -- 1.1.0: побочный вид не в мусор и не в «Готовые семена», а в сундук 5 «Побочные семена»
+    local info = keep and { id = s.id, gr = s.gr, ga = s.ga, re = s.re, store = true, mut = true } or sideInfo(s)
+    info.mut = true
+    local slots = pickSeeds(info)
+    sideNote(s, slots, info)
+    addMut(s.id, s, info.side and #slots or 0)
     st.stat.muts = (st.stat.muts or 0) + 1
     r.child, r.mut = nil, nil
     if nb >= 2 then newDouble(c) else r.double = nil end
@@ -1394,7 +1430,7 @@ local function init()
 end
 
 local function runLoop()
-  local ok, err = pcall(function()
+  local ok, err = xpcall(function()
     if L.pos.h ~= L.TRAVEL then L.log("Робот не на высоте пути (h=" .. L.pos.h .. ") — поднимаюсь."); L.toH(L.TRAVEL) end
     local dirty = st.running
     st.running = true
@@ -1419,7 +1455,7 @@ local function runLoop()
       elseif ph == "finish" then finish()
       else break end
     end
-  end)
+  end, FARM_ONERR or function(e) return e end)   -- FARM_ONERR (пульт ic2farm): запомнить место ошибки для журнала
   if not ok and err ~= STOP then
     pcall(save)
     error(err, 0)

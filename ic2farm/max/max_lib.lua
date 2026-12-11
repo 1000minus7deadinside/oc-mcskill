@@ -5,6 +5,8 @@ local computer = require("computer")
 local sides = require("sides")
 local event = require("event")
 local serialization = require("serialization")
+-- запись на диск не удалась (диск полон): сообщить пульту ic2farm (FARM_DISKFULL), если он есть
+local function diskFail(p) if FARM_DISKFULL then pcall(FARM_DISKFULL, p) end end
 
 local L = {}
 L.HOME = FARM_HOME or "/home/farm"
@@ -12,7 +14,7 @@ L.DIR = FARM_DIR or (L.HOME .. "/data/max3")
 L.STATE = L.DIR .. "/max_state.dat"
 L.LOG = L.DIR .. "/max.log"
 L.POS = FARM_POS or (L.HOME .. "/pos.dat")
-L.VERSION = "1.0.1"
+L.VERSION = "1.1.0"
 
 local function loadMod(name)
   local fn, err = loadfile(L.HOME .. "/" .. name .. ".lua")
@@ -55,7 +57,7 @@ function L.log(msg)
       pcall(fs.remove, L.LOG .. ".old"); pcall(fs.rename, L.LOG, L.LOG .. ".old")
     end
     local f = io.open(L.LOG, "a")
-    if f then f:write(string.format("[%8.0f] %s\n", computer.uptime(), msg)); f:close() end
+    if f then local w = f:write(string.format("[%8.0f] %s\n", computer.uptime(), msg)); f:close(); if not w then diskFail(L.LOG) end else diskFail(L.LOG) end
   end)
   return ok
 end
@@ -92,9 +94,9 @@ function L.saveState(st)
   if not ok then L.log("не сохранить состояние: " .. tostring(s)); return false end
   local tmp = L.STATE .. ".tmp"
   local f = io.open(tmp, "w")
-  if not f then return false end
+  if not f then diskFail(tmp); return false end
   local wok = f:write(s); f:close()
-  if not wok then L.log("не записать состояние (диск полон?)"); return false end
+  if not wok then diskFail(tmp); L.log("не записать состояние (диск полон?)"); return false end
   local fs = require("filesystem")
   pcall(fs.remove, L.STATE)
   if not fs.rename(tmp, L.STATE) then
@@ -109,7 +111,7 @@ L.pos = { x = 0, z = 0, f = 0 }
 -- позиция пишется в маленький файл после КАЖДОГО шага/поворота: после рестарта сервера робот знает, где он
 function L.savePos()
   local f = io.open(L.POS, "w")
-  if f then f:write(string.format("%d %d %d", L.pos.x, L.pos.z, L.pos.f)); f:close() end
+  if f then local w = f:write(string.format("%d %d %d", L.pos.x, L.pos.z, L.pos.f)); f:close(); if not w then diskFail(L.POS) end else diskFail(L.POS) end
 end
 function L.loadPos()
   local f = io.open(L.POS, "r")

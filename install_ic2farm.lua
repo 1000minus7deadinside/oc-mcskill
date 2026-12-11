@@ -92,6 +92,40 @@ local function appendShrc(lines)
   return true
 end
 
+-- автозапуск СТАРЫХ программ грядок (MAX, ic2crops, пара, АВТО, crops_net) выключаем: строку в /home/.shrc
+-- превращаем в комментарий. Файлы старых программ НЕ удаляются. Чужие программы (магазин, AE2...) не трогаем.
+local OLD_PAT = { "^/home/max/", "^/home/crops/", "^/home/duo/", "^/home/auto/", "^/home/cnet/", "^max run", "^max$", "^crops run", "^crops auto",
+  "^crops$", "^auto run", "^cn_robot", "^cn_pc" }
+local function isOldAuto(l)
+  l = tostring(l or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  if l == "" or l:sub(1, 1) == "#" or l == "/home/farm/boot.lua" then return false end
+  for _, p in ipairs(OLD_PAT) do if l:find(p) then return true end end
+  return false
+end
+local function disableOldAutostart()
+  local path = "/home/.shrc"
+  if not fs.exists(path) then return 0 end
+  local f = io.open(path, "r")
+  if not f then return 0 end
+  local cur = f:read("*a") or ""
+  f:close()
+  local out, off = {}, {}
+  for line in (cur .. (cur:find("\n$") and "" or "\n")):gmatch("([^\r\n]*)\r?\n") do
+    if isOldAuto(line) then off[#off + 1] = line; out[#out + 1] = "# ic2farm выключил: " .. line
+    else out[#out + 1] = line end
+  end
+  if #off == 0 then return 0 end
+  local w = io.open(path, "w")
+  if not w then print("!! Не удалось изменить /home/.shrc"); return 0 end
+  w:write(table.concat(out, "\n") .. "\n")
+  w:close()
+  print("")
+  print("Выключил автозапуск старых программ грядок (файлы НЕ удалены):")
+  for _, l in ipairs(off) do print("  " .. l) end
+  print("Теперь при включении запускается только ic2farm.")
+  return #off
+end
+
 local function movePart(tmp, dest)
   if fs.exists(dest) then pcall(fs.remove, dest) end
   local renamed = false
@@ -423,6 +457,7 @@ local function main()
   end
   local ok, v = install(isRobot)
   if not ok then return end
+  pcall(disableOldAutostart)
   appendShrc({ AUTO_LINE })
   local w = wirelessInfo()
   if w == "none" then print("!! НЕТ сетевой карты. Нужна беспроводная (Wireless Network Card).")

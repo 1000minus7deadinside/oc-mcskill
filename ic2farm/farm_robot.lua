@@ -1,4 +1,4 @@
--- farm_robot.lua : ic2farm — РОБОТ (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.0.0
+-- farm_robot.lua : ic2farm — РОБОТ (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.1.0
 -- Запускается загрузчиком /home/farm/boot.lua при включении робота (автозапуск). Управление — только с ПК:
 -- режим (3x3 вывод семян / 3x3 улучшение 31/31/1 / 9x9 вывод семян), культура, старт/стоп, проверка поля,
 -- обновление по сети (файлы приходят с ПК, проверяются, старые остаются в /home/farm/old для отката).
@@ -7,6 +7,79 @@
 --                    farm newpc      — забыть ПК (обновления принимаются только от «своего» ПК)
 -- Нужна беспроводная сетевая карта (Wireless Network Card).
 local args = { ... }
+
+---------------------------------------------------------------- НАДЗОР (supervisor)
+-- Сам пульт робота запускается ниже как «дочерний» (аргумент "__child"). Если он упал (ошибка в программе,
+-- сбой детали, лаг сервера) — ошибка с местом (файл:строка) пишется в ЖУРНАЛ ОШИБОК, и через 10 с пульт
+-- запускается снова. Не перезапускается: Ctrl+Alt+C, ЖЁСТКАЯ ОСТАНОВКА с ПК, новая версия в «пробном» запуске
+-- (тогда boot.lua сам вернёт прежнюю версию).
+if args[1] ~= "__child" then
+  local event = require("event")
+  local computer = require("computer")
+  local fs = require("filesystem")
+  local serialization = require("serialization")
+  local HOME = "/home/farm"
+  do local S = package.loaded.farm_shell_state; if S and S.stop then pcall(S.stop) end end
+  local cmd = args[1]
+  local supervise = (cmd == nil or cmd == "run" or cmd == "auto")
+  local cargs = args
+  local fails, lastFail = 0, -1e9
+  local function journal(msg, tb)
+    pcall(function()
+      local ef = loadfile(HOME .. "/farm_err.lua")
+      if not ef then return end
+      local E = ef()
+      local p = HOME .. "/errors.dat"
+      local J = E.load(p, function(path)
+        local f = io.open(path, "r"); if not f then return nil end
+        local s = f:read("*a"); f:close()
+        local ok, t = pcall(serialization.unserialize, s); return ok and t or nil
+      end)
+      local at = E.place(msg, tb)
+      local m = tostring(msg):gsub("^[%w_%-/]+%.lua:%d+: ", "")
+      local fn = loadfile(HOME .. "/farm_net.lua")
+      local t = fn and fn().realNow(HOME) or computer.uptime()
+      local v, fix = E.classify(msg, tb, { repeats = E.repeats(J, m, at, t) })
+      E.add(J, { m = m:sub(1, 300), at = at, v = v, fix = fix, w = "пульт робота упал" }, t)
+      local f = io.open(p, "w")
+      if f then f:write(serialization.serialize(J)); f:close() end
+    end)
+  end
+  while true do
+    local fn, lerr = loadfile(HOME .. "/farm_robot.lua")
+    if not fn then journal("не загрузился farm_robot.lua: " .. tostring(lerr)); error(lerr, 0) end
+    local tb
+    local ok, res = xpcall(fn, function(e)
+      if type(e) == "string" then local okT, t = pcall(debug.traceback, e, 2); tb = okT and t or e end
+      return e
+    end, "__child", table.unpack(cargs))
+    if ok then
+      if type(res) == "table" and res.shell then
+        -- робот остаётся в консоли (#); ПК видит «ОСТАНОВЛЕН ВРУЧНУЮ» и может включить программу снова
+        local sf = loadfile(HOME .. "/farm_shell.lua")
+        if sf then local okS, inst = pcall(sf); if okS and type(inst) == "function" then pcall(inst, res.shell) end end
+      end
+      return
+    end
+    local logged = type(res) == "table" and res.farm
+    local e = logged and tostring(res.m) or tostring(res)
+    if e:find("interrupted") or not supervise then error(e, 0) end
+    if not logged then journal(e, tb) end                         -- ошибка при запуске (до главного цикла)
+    if fs.exists(HOME .. "/upd.flag") then error(e, 0) end       -- новая версия упала: откат делает boot.lua
+    if computer.uptime() - lastFail > 3600 then fails = 0 end
+    fails, lastFail = fails + 1, computer.uptime()
+    local wait = fails > 5 and 60 or 10
+    print("ic2farm: пульт робота упал: " .. e)
+    print("Записано в журнал ошибок. Перезапуск через " .. wait .. " с (Ctrl+Alt+C — отмена).")
+    local t0 = computer.uptime()
+    while computer.uptime() - t0 < wait do
+      local okP, perr = pcall(event.pull, 0.5)
+      if not okP then if tostring(perr):find("interrupted") then return end; error(perr, 0) end
+    end
+    cargs = { "auto" }
+  end
+end
+table.remove(args, 1)
 local component = require("component")
 local computer = require("computer")
 local event = require("event")
@@ -23,6 +96,16 @@ local AUTO_LINE = "/home/farm/boot.lua"
 local OLD_AUTO = { ["/home/max/run.lua"] = true, ["/home/crops/run.lua"] = true, ["crops run"] = true,
   ["crops run auto"] = true, [AUTO_LINE] = true, ["crops auto"] = true,
   ["/home/cnet/cn_robot.lua auto"] = true, ["/home/auto/auto.lua run"] = true, ["/home/auto/auto.lua run auto"] = true, ["auto run"] = true, ["auto run auto"] = true }
+-- строка автозапуска СТАРОЙ программы грядок (MAX, ic2crops, пара, АВТО, crops_net): её отключаем, файлы не трогаем
+local function isOldAuto(l)
+  l = tostring(l or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  if l == AUTO_LINE then return false end
+  if OLD_AUTO[l] then return true end
+  for _, p in ipairs({ "^/home/max/", "^/home/crops/", "^/home/duo/", "^/home/auto/", "^/home/cnet/cn_robot", "^max run", "^max$", "^crops run", "^crops auto" }) do
+    if l:find(p) then return true end
+  end
+  return false
+end
 
 local function loadNet()
   local fn, err = loadfile(DIR .. "/farm_net.lua")
@@ -41,7 +124,7 @@ local UPD = (function()
 end)()
 
 -- общая схема ic2farm для всех режимов: Р (0,0) зарядка, сундуки 1..4 в ряд справа, поле x=1..N, z=0..N-1
-local POS = { home = { 0, 0 }, supply = { 0, 1 }, input = { 0, 1 }, output = { 0, 2 }, trash = { 0, 3 }, store = { 0, 4 } }
+local POS = { home = { 0, 0 }, supply = { 0, 1 }, input = { 0, 1 }, output = { 0, 2 }, trash = { 0, 3 }, store = { 0, 4 }, side = { 0, 5 } }
 local ENG = {
   max = { main = DIR .. "/max/max.lua", libPath = DIR .. "/max/max_lib.lua", lib = "max_lib.lua" },
   auto = { main = DIR .. "/auto/auto.lua", libPath = DIR .. "/auto/auto_lib.lua", lib = "auto_lib.lua" },
@@ -79,13 +162,19 @@ local function readTable(p)
   end
   return nil
 end
+-- диск робота полон (запись не удалась): проблема на ПК + запись в журнал ошибок
+local DISK = { full = false, at = -1e9, path = nil, logged = false }
+local function diskFull(p)
+  DISK.full, DISK.at, DISK.path = true, computer.uptime(), tostring(p)
+end
 local function writeTable(p, t)
   local s = N.ser(t)
   if not s then return false end
   local tmp = p .. ".tmp"
   local f = io.open(tmp, "w")
-  if not f then return false end
-  f:write(s); f:close()
+  if not f then diskFull(tmp); return false end
+  local w = f:write(s); f:close()
+  if not w then diskFull(tmp); pcall(fs.remove, tmp); return false end
   if fs.exists(p) then fs.remove(p) end
   return fs.rename(tmp, p)
 end
@@ -107,7 +196,7 @@ local function setAutostart(on)
   local lines = {}
   local h = io.open(rc, "r")
   if h then
-    for l in h:lines() do if not OLD_AUTO[trim(l)] then lines[#lines + 1] = l end end
+    for l in h:lines() do if not isOldAuto(l) and trim(l) ~= AUTO_LINE then lines[#lines + 1] = l end end
     h:close()
   end
   if on then lines[#lines + 1] = AUTO_LINE end
@@ -120,7 +209,9 @@ local kind, P, mode      -- kind: программа ("max" | "auto"), mode: р�
 local net                -- связь (nil — нет карты)
 local pc = { addr = nil, seen = -1e9 }
 local ctl = { soft = false, now = false, nowFired = false, state = "idle", restartAt = nil, lastErr = nil, note = nil,
-  updAfter = false, updNow = false, updRes = nil }
+  updAfter = false, updNow = false, updRes = nil,
+  hard = false, parking = false, parkUntil = 0,   -- ЖЁСТКАЯ ОСТАНОВКА с ПК
+  pause = false, testReq = false, testing = false, exit = nil, lastAct = 0, tb = nil, reset = false }
 local upd = nil          -- приём обновления: { v, files = {...}, need = { [p] = e }, ready }
 local cur = { L = nil, st = nil, cnt = {}, alerts = {}, warns = {}, screen = nil, last = nil, pcfg = nil }
 local idle = { L = nil, st = nil, at = -1e9 }
@@ -143,24 +234,27 @@ local function pcOnline() return pc.addr ~= nil and now() - pc.seen < N.ONLINE e
 ---------------------------------------------------------------- буфер журнала (не доставленные на ПК строки)
 local OB = { ep = nil, nx = 1, h = 1, l = {}, bytes = 0, dr = 0, dirty = false, savedAt = 0 }
 local OB_LIMIT = 48000
+local OB_MAXN = 200      -- обычный журнал: не больше 200 недоставленных строк (старые удаляются)
 local function newEpoch()
   local t = N.realNow(DIR) or 0
   return string.format("%d-%04d-%s", math.floor(t), math.random(0, 9999), tostring(computer.address and computer.address() or "r"):sub(1, 4))
 end
 function OB.load()
+  -- 1.1.0: после каждого включения — НОВАЯ «эпоха» журнала и номера строк с 1. ПК при новой эпохе принимает
+  -- строки заново (раньше номера продолжались со старого outbox.dat +1000, и если ПК ушёл дальше — новые строки
+  -- молча терялись). Недоставленные строки из файла переносятся в новую эпоху.
   local t = readTable(OUT_PATH)
-  if t and type(t.ep) == "string" and type(t.l) == "table" then
-    OB.ep = t.ep
-    OB.nx = math.floor(tonumber(t.nx) or 1) + 1000   -- после выключения номера точно новые
+  OB.ep = newEpoch()
+  OB.nx = 1
+  if t and type(t.l) == "table" then
     OB.dr = tonumber(t.dr) or 0
     for _, e in ipairs(t.l) do
-      if type(e) == "table" and tonumber(e.s) and type(e.m) == "string" then
-        OB.l[#OB.l + 1] = { s = tonumber(e.s), t = tonumber(e.t), m = e.m }
+      if type(e) == "table" and type(e.m) == "string" then
+        OB.l[#OB.l + 1] = { s = OB.nx, t = tonumber(e.t), m = e.m }
+        OB.nx = OB.nx + 1
         OB.bytes = OB.bytes + #e.m + 24
       end
     end
-  else
-    OB.ep = newEpoch()
   end
   OB.dirty = true
 end
@@ -177,7 +271,7 @@ function OB.add(m)
   OB.nx = OB.nx + 1
   OB.l[#OB.l + 1] = e
   OB.bytes = OB.bytes + #e.m + 24
-  while OB.bytes > OB_LIMIT and OB.pending() > 1 do
+  while (OB.bytes > OB_LIMIT or OB.pending() > OB_MAXN) and OB.pending() > 1 do
     local x = OB.l[OB.h]
     OB.l[OB.h] = false
     OB.h = OB.h + 1
@@ -199,13 +293,14 @@ end
 function OB.save()
   local l = {}
   for i = OB.h, #OB.l do l[#l + 1] = OB.l[i] end
-  if writeTable(OUT_PATH, { ep = OB.ep, nx = OB.nx, dr = OB.dr, l = l }) then OB.dirty = false end
+  if writeTable(OUT_PATH, { ep = OB.ep, nx = OB.nx, dr = OB.dr, l = l }) then OB.dirty = false end   -- нет места — DISK.full
   OB.savedAt = now()
 end
 
 ---------------------------------------------------------------- отправка
 local function send(typ, body, to)
   if not net then return false end
+  if ctl.reset and typ ~= "res" then return false end     -- сброс до заводских: роботу больше нечего сообщать
   to = to or pc.addr
   return net:send(to, typ, body)
 end
@@ -226,6 +321,86 @@ local function flushLog()
   local dr = OB.dr > 0 and OB.dr or nil
   send("log", { ep = OB.ep, dr = dr, l = batch })
   inflight = { upto = batch[#batch].s, at = t, dr = dr or 0 }
+end
+
+
+---------------------------------------------------------------- ЖУРНАЛ ОШИБОК (отдельно от обычного журнала)
+local E = (function()
+  local fn = loadfile(DIR .. "/farm_err.lua")
+  if not fn then return nil end
+  local ok, m = pcall(fn)
+  return ok and m or nil
+end)()
+local ERR_PATH = DIR .. "/errors.dat"
+local J
+local function jLoad()
+  if not J then J = E and E.load(ERR_PATH, readTable) or { l = {}, seq = 0 } end
+  return J
+end
+-- o = { m = текст, tb = трассировка, at = место, v = вердикт, fix = что делать, recovered = прошло после повтора, w = что делал }
+local function jAdd(o)
+  if not E then return end
+  jLoad()
+  local m = N.cutU((tostring(o.m or "?"):gsub("^[%w_%-/]+%.lua:%d+: ", "")), 300)
+  local at = o.at or E.place(o.m, o.tb)
+  local t = N.realNow(DIR) or now()
+  local v, fix, what = E.classify(o.m, o.tb, { v = o.v, fix = o.fix, recovered = o.recovered, repeats = E.repeats(J, m, at, t) })
+  local e = E.add(J, { m = m, at = at, v = v, fix = fix, w = o.w or what, rc = o.recovered and true or nil, tb = (v == "prog" or v == "other") and o.tb and N.cutU(tostring(o.tb), 300) or nil }, t)
+  writeTable(ERR_PATH, J)
+  if pcOnline() then pcall(send, "er", { l = { e }, seq = J.seq }) end
+  stDirty = true
+  return e
+end
+-- «диск полон»: одна запись в журнал на каждый новый случай
+local function diskCheck()
+  if DISK.full and not DISK.logged then
+    DISK.logged = true
+    jAdd({ m = "не записался файл " .. tostring(DISK.path) .. " — диск робота полон", v = "hw",
+      fix = "Освободите диск робота (удалите старые программы в /home) или поставьте диск больше." })
+  end
+  if DISK.full and now() - DISK.at > 600 then DISK.full, DISK.logged = false, false end   -- 10 минут без ошибок — снято
+end
+
+---------------------------------------------------------------- ПОБОЧНЫЕ СЕМЕНА (режимы «вывод семян»)
+-- Вид не тот, что выводим: мешки — в сундук 5 «Побочные семена» (нет сундука 5 — в 4 «Запас»). Здесь — список:
+-- вид, лучшие гены, когда, сколько. Очищается ТОЛЬКО когда робот стоит и получил другое задание (режим/культура).
+local SIDE_PATH = DIR .. "/side.dat"
+local SIDE
+local function sideLoad()
+  if not SIDE then
+    SIDE = readTable(SIDE_PATH) or {}
+    if type(SIDE.l) ~= "table" then SIDE.l = {} end
+    SIDE.ep = tonumber(SIDE.ep) or 1
+  end
+  return SIDE
+end
+-- x = { id, ru, gr, ga, re, n = мешков, ch = номер сундука (5|4|3) }
+local function sideAdd(x)
+  local S = sideLoad()
+  if type(x) ~= "table" or not x.id then return end
+  local e
+  for _, y in ipairs(S.l) do if y.id == x.id then e = y end end
+  local t = N.realNow(DIR)
+  if not e then e = { id = tostring(x.id), ru = x.ru, t = t, c = 0, n = 0, tr = 0 }; S.l[#S.l + 1] = e end
+  e.c = (e.c or 0) + 1
+  e.last = t
+  if x.ch == 3 then e.tr = (e.tr or 0) + (tonumber(x.n) or 0) else e.n = (e.n or 0) + (tonumber(x.n) or 0) end
+  if tonumber(x.gr) and (not e.gr or x.gr + (x.ga or 0) > e.gr + (e.ga or 0)) then e.gr, e.ga, e.re = x.gr, x.ga, x.re end
+  e.ch = x.ch
+  while #S.l > 60 do table.remove(S.l, 1) end
+  S.total = (tonumber(S.total) or 0) + 1
+  writeTable(SIDE_PATH, S)
+  stDirty = true
+end
+-- новое задание (другой режим или культура) — список очищается
+local function sideTask(md, tg)
+  local S = sideLoad()
+  if S.md == nil and S.tg == nil and #S.l == 0 then S.md, S.tg = md, tg; writeTable(SIDE_PATH, S); return false end
+  if S.md == md and S.tg == tg then return false end
+  SIDE = { l = {}, ep = S.ep + 1, md = md, tg = tg }
+  writeTable(SIDE_PATH, SIDE)
+  stDirty = true
+  return true
 end
 
 ---------------------------------------------------------------- данные для ПК
@@ -291,6 +466,15 @@ local function statusBody()
     err = ctl.lastErr, note = ctl.note, last = cur.last and N.cutU(cur.last, 120) or nil }
   if ctl.state == "restart" and ctl.restartAt then b.ra = math.max(0, math.floor(ctl.restartAt - now())) end
   if (ctl.state == "run") and cur.L and cur.L.stopRequested then b.s = "stopping" end
+  if cfg.manual or ctl.hard then b.s = "manual" end
+  if cfg.paused then b.pz = true end
+  if ctl.testing then b.s = "test"; b.tp = ctl.testPct; b.tx = ctl.testTxt end
+  if type(cfg.lastTest) == "table" then b.tv, b.tt, b.tk = N.cutU(tostring(cfg.lastTest.verdict), 150), cfg.lastTest.t, cfg.lastTest.v end
+  b.ia = math.floor(now() - (ctl.lastAct or 0))                      -- секунд без единого действия (зависание)
+  b.je = jLoad().seq
+  do local S = sideLoad(); b.sd, b.se = #S.l, S.ep end
+  if DISK.full then b.dk = 1 end
+  if ctl.home then b.hm = N.cutU(ctl.home, 150) end
   if now() - capsAt > 60 then
     capsCache, capsAt = caps(), now()
     local man = UPD and UPD.readManifest(DIR)
@@ -530,6 +714,22 @@ end
 
 ---------------------------------------------------------------- регулярные дела (таймер, перехваты)
 local markGoodLater   -- задаётся в main
+-- обычный журнал программы робота: только последние 200 строк
+local function trimLines(path, keep)
+  if not path or not fs.exists(path) then return end
+  local f = io.open(path, "r")
+  if not f then return end
+  local t = {}
+  for l in f:lines() do t[#t + 1] = l end
+  f:close()
+  if #t <= keep + 40 then return end
+  local w = io.open(path .. ".tmp", "w")
+  if not w then diskFull(path); return end
+  local ok = w:write(table.concat(t, "\n", #t - keep + 1, #t) .. "\n"); w:close()
+  if not ok then diskFull(path); pcall(fs.remove, path .. ".tmp"); return end
+  fs.remove(path); fs.rename(path .. ".tmp", path)
+end
+local trimAt = -1e9
 local function pump()
   if pumping then return end
   pumping = true
@@ -539,6 +739,13 @@ local function pump()
     if stDirty and t - lastStSent >= 1 then sendStatus() end
     flushLog()
     if OB.dirty and t - OB.savedAt > 30 then OB.save() end
+    diskCheck()
+    if t - trimAt > 120 then
+      trimAt = t
+      local L = progLib()
+      if L and L.LOG then trimLines(L.LOG, 200); if fs.exists(L.LOG .. ".old") then fs.remove(L.LOG .. ".old") end end
+      trimLines(CRASH_PATH, 200)
+    end
   end)
   pumping = false
 end
@@ -685,6 +892,8 @@ local function applyStart(target, newMode)
   local ok, err = pcall(L.saveState, st)
   if not ok then return false, "не записалось состояние: " .. tostring(err) end
   idle.st = st
+  -- другое задание (режим или культура) — список «Побочные семена» начинается заново
+  if sideTask(cfg.mode, targetOf(st)) then logLine("Новое задание — список «Побочные семена» очищен.") end
   return true, targetOf(st)
 end
 
@@ -821,6 +1030,7 @@ local function doCmd(from, b)
       if okS then
         cfg.job.running = true
         cfg.job.target = res
+        cfg.paused, ctl.pause = nil, false
         saveCfg()
         ctl.soft, ctl.now, ctl.nowFired = false, false, false
         ctl.note = nil
@@ -833,6 +1043,7 @@ local function doCmd(from, b)
   elseif op == "stop" or op == "stopnow" then
     if cfg.job.running then
       ctl.soft = true
+      cfg.paused, ctl.pause = nil, false            -- СТОП снимает паузу
       if op == "stopnow" then ctl.now = true end
       if cur.L then cur.L.stopRequested = true end
       cfg.job.running = false
@@ -852,6 +1063,60 @@ local function doCmd(from, b)
     else
       ok, msg = false, "Робот не работает. Нажмите ЗАПУСК — поле он проверит первым делом."
     end
+  elseif op == "pause" then
+    if not cfg.job.running then ok, msg = false, "Робот не работает — ставить на паузу нечего."
+    elseif cfg.paused then ok, msg = true, "Робот уже на паузе."
+    else
+      cfg.paused, ctl.pause = true, true; saveCfg()
+      logLine("Команда с ПК: ПАУЗА (после текущего шага).")
+      ok, msg = true, "Робот встанет на паузу после текущего шага."
+    end
+  elseif op == "resume" then
+    if not cfg.paused then ok, msg = true, "Робот не на паузе."
+    else
+      cfg.paused, ctl.pause = nil, false; saveCfg()
+      logLine("Команда с ПК: ПРОДОЛЖИТЬ после паузы.")
+      ok, msg = true, "Робот продолжает работу."
+    end
+  elseif op == "hardstop" then
+    ctl.hard, ctl.exit = true, ctl.exit or "hard"
+    cfg.manual, cfg.paused, ctl.pause = true, nil, false
+    cfg.job.running = false
+    saveCfg()
+    if cur.L then cur.L.stopRequested = true end
+    logLine("!! ЖЁСТКАЯ ОСТАНОВКА с ПК: робот бросает работу, выключает программу и выходит в консоль (#).")
+    ok, msg = true, "Робот остановлен. Программа выключается, на роботе будет консоль (#)."
+  elseif op == "unmanual" then
+    ok, msg = true, "Программа робота уже включена."
+  elseif op == "factory" then
+    if cfg.pc and cfg.pc ~= from then ok, msg = false, "Сброс принимается только от своего ПК."
+    else
+      ctl.hard, ctl.exit, ctl.reset = true, "reset", true
+      cfg.job.running = false
+      if cur.L then cur.L.stopRequested = true end
+      logLine("!! СБРОС ДО ЗАВОДСКИХ с ПК: робот удаляет всё в /home и перезагружается как новый.")
+      ok, msg = true, "Робот очищается и перезагрузится как новый (чистый OpenOS)."
+    end
+  elseif op == "selftest" then
+    if ctl.testing or ctl.testReq then ok, msg = true, "Тест уже идёт."
+    else
+      ctl.testReq = true
+      logLine("Команда с ПК: ТЕСТ ОШИБОК (около 2 минут; работа на это время на паузе).")
+      ok, msg = true, "Тест начат: около 2 минут. Работа на это время на паузе."
+    end
+  elseif op == "errs" then
+    local JJ = jLoad()
+    local l = {}
+    for i = math.max(1, #JJ.l - 59), #JJ.l do l[#l + 1] = JJ.l[i] end
+    ok, msg = true, "ok"
+    send("er", { l = l, seq = JJ.seq, all = true }, from)
+  elseif op == "side" then
+    local S = sideLoad()
+    ok, msg = true, "ok"
+    send("sd", { l = S.l, ep = S.ep, md = S.md, tg = S.tg, total = S.total }, from)
+  elseif op == "tres" then
+    ok, msg = true, "ok"
+    if type(cfg.lastTest) == "table" then send("tst", cfg.lastTest, from) end
   elseif op == "upb" or op == "upf" or op == "upc" or op == "upr" then
     if cfg.pc ~= from then ok, msg = false, "Обновления принимаются только от своего ПК (на роботе: farm newpc — сменить ПК)."
     elseif not UPD then ok, msg = false, "нет farm_update.lua — переустановите робота"
@@ -953,6 +1218,8 @@ local function onModem(...)
         end
         flushLog()
       end
+    elseif typ == "pong" then
+      ctl.pong = tonumber(body.i)
     elseif typ == "cmd" then
       if pc.addr ~= from or not pcOnline() then redraw = true end
       pc.addr, pc.seen = from, now()
@@ -998,8 +1265,35 @@ local function drainNet()
   if not ok then error(err, 0) end   -- Ctrl+Alt+C («interrupted») — как обычно
 end
 
+local function safePull(t)
+  local ok, e = pcall(event.pull, t)
+  if not ok then
+    if tostring(e):find("interrupted") then return "interrupted" end
+    error(e, 0)
+  end
+  return e
+end
+
+local HARD = "interrupted (ЖЁСТКАЯ ОСТАНОВКА с ПК)"
+local function hardCheck()
+  if ctl.hard and not (ctl.parking and now() < ctl.parkUntil) then error(HARD, 0) end
+end
+-- ожидание с работой сети (команды ПК доходят) и проверкой ЖЁСТКОЙ ОСТАНОВКИ
+local function waitNet(sec)
+  local dl = now() + (tonumber(sec) or 0)
+  repeat
+    if safePull(math.max(0.05, math.min(0.5, dl - now()))) == "interrupted" then error("interrupted", 0) end
+    hardCheck()
+    ctl.lastAct = now()
+    pump()
+  until now() >= dl
+end
+
+local pausePoint, runTestNow        -- ниже
+local inPause = false
 local function checkStop()
   drainNet()
+  hardCheck()
   local L = cur.L
   if L and ctl.soft and not L.stopRequested then L.stopRequested = true end
   if ctl.now then
@@ -1008,7 +1302,103 @@ local function checkStop()
     if L then L.stopRequested = true end
     error("interrupted (стоп с ПК)", 0)
   end
+  if (ctl.pause or ctl.testReq) and not inPause and not ctl.parking then pausePoint() end
   pump()
+end
+
+-- ПАУЗА с ПК (после текущего шага) и ТЕСТ ОШИБОК во время работы
+pausePoint = function()
+  inPause = true
+  local ok, err = pcall(function()
+    if ctl.testReq then runTestNow() end
+    if ctl.pause then
+      logLine("ПАУЗА: робот ждёт «ПРОДОЛЖИТЬ» на ПК.")
+      ctl.state = "pause"; stDirty = true; pump()
+      while ctl.pause and not ctl.hard and not ctl.now and not ctl.soft do
+        ctl.lastAct = now()
+        if safePull(0.5) == "interrupted" then error("interrupted", 0) end
+        if ctl.testReq then runTestNow() end
+        pump()
+      end
+      ctl.state = "run"; stDirty = true
+      if not ctl.hard then logLine("Пауза снята — продолжаю.") end
+    end
+  end)
+  inPause = false
+  if not ok then error(err, 0) end
+  hardCheck()
+end
+
+---------------------------------------------------------------- ПОВТОР ВМЕСТО ПЕРЕЗАПУСКА
+-- Каждый вызов детали робота (геоанализатор, контроллер инвентаря, движение) из программы робота идёт через
+-- «охрану»: перед вызовом — проверка ЖЁСТКОЙ ОСТАНОВКИ и сети (раз в секунду); если деталь выдала ошибку
+-- (лаг сервера, перезагрузка чанка: «index out of bounds» и т.п.) или геоанализатор ответил пусто —
+-- ждём 2, 4, 8 с и повторяем. Получилось — запись «сервер/лаг» в журнал ошибок и работа дальше.
+-- Не получилось за 4 попытки — ошибка уходит выше (перезапуск программы через 15 с, как раньше).
+local NILBAD = { analyze = true, scan = true }
+local function tbHere()
+  local ok, t = pcall(debug.traceback, "", 3)
+  return ok and t or nil
+end
+local function guarded(name, short, f)
+  return function(...)
+    hardCheck()
+    if now() - lastDrain >= 1 then drainNet(); hardCheck() end
+    ctl.lastAct = now()
+    local r = table.pack(pcall(f, ...))
+    local nilBad = NILBAD[short] and r[1] and r[2] == nil
+    if r[1] and not nilBad then return table.unpack(r, 2, r.n) end
+    local err = r[1] and "нет ответа (пусто)" or r[2]
+    if tostring(err):find("interrupted") then error(err, 0) end
+    local first = tostring(err)
+    for try = 1, 3 do
+      waitNet(2 ^ try)
+      r = table.pack(pcall(f, ...))
+      nilBad = NILBAD[short] and r[1] and r[2] == nil
+      if r[1] and not nilBad then
+        jAdd({ m = name .. ": " .. first .. " — ответило с " .. (try + 1) .. "-й попытки", recovered = true, tb = tbHere(), w = "деталь не ответила" })
+        return table.unpack(r, 2, r.n)
+      end
+      if not r[1] then
+        err = r[2]
+        if tostring(err):find("interrupted") then error(err, 0) end
+      end
+    end
+    if nilBad then
+      jAdd({ m = name .. ": нет ответа 4 раза подряд", v = "lag", tb = tbHere(),
+        fix = "Сервер тормозит или чанк не загружен. Робот продолжает работу." })
+      return table.unpack(r, 2, r.n)
+    end
+    error(err, 0)
+  end
+end
+local function wrapProxy(prefix, src)
+  local cache = {}
+  return setmetatable({}, { __index = function(_, k)
+    local v = src[k]
+    if cache[k] then return cache[k] end
+    local tv = type(v)
+    if tv == "function" or (tv == "table" and k ~= "fields") then
+      local g = guarded(prefix .. k, k, v)
+      cache[k] = g
+      return g
+    end
+    return v
+  end })
+end
+local GUARD = { c = {}, robot = nil }
+local GC = setmetatable({}, { __index = function(_, k)
+  if k == "geolyzer" or k == "inventory_controller" or k == "robot" then
+    local p = component[k]                           -- нет детали — та же ошибка, что и без охраны
+    local w = GUARD.c[k]
+    if not w or w.src ~= p then w = { src = p, px = wrapProxy(k .. ".", p) }; GUARD.c[k] = w end
+    return w.px
+  end
+  return component[k]
+end })
+local function guardedRobot()
+  if not GUARD.robot then GUARD.robot = wrapProxy("robot.", require("robot")) end
+  return GUARD.robot
 end
 
 local scr, inDraw = nil, false
@@ -1042,7 +1432,7 @@ end
 
 local function hookLib(L)
   cur.L = L
-  L.stopRequested = ctl.soft or false
+  L.stopRequested = ctl.soft or ctl.hard or false
   local oLog = L.log
   if type(oLog) == "function" then
     L.log = function(msg)
@@ -1076,6 +1466,7 @@ local function hookLib(L)
       local deadline = computer.uptime() + (tonumber(sec) or 0)
       repeat
         oSleep(math.min(math.max(deadline - computer.uptime(), 0), 1))
+        ctl.lastAct = now()
         checkStop()
       until computer.uptime() >= deadline
     end
@@ -1127,6 +1518,20 @@ local function makeEnv()
   env.FARM_HOME, env.FARM_DIR, env.FARM_POS, env.FARM_CFG = DIR, DIR .. "/data/" .. mode, DIR .. "/pos.dat", progCfg()
   pcall(function() if not fs.exists(env.FARM_DIR) then fs.makeDirectory(env.FARM_DIR) end end)
   env.print = hookedPrint
+  env.require = function(name)
+    if name == "component" then return GC end
+    if name == "robot" then return guardedRobot() end
+    return require(name)
+  end
+  env.FARM_ONERR = function(e)
+    if type(e) == "string" and not e:find("interrupted") then
+      local ok, t = pcall(debug.traceback, e, 2)
+      ctl.tb = ok and t or nil
+    end
+    return e
+  end
+  env.FARM_DISKFULL = diskFull
+  env.FARM_SIDE = sideAdd
   env.loadfile = function(path, mode, e)
     if type(path) ~= "string" then return nil, "плохой путь" end
     local f, why = io.open(path, "r")
@@ -1153,7 +1558,134 @@ local function runProgramOnce()
   local env = makeEnv()
   local fn, err = env.loadfile(P.main)
   if not fn then return false, "не загрузилась " .. P.main .. ": " .. tostring(err) end
-  return pcall(fn, "run", "auto")
+  ctl.tb = nil
+  return xpcall(fn, function(e)
+    if type(e) == "string" and not ctl.tb and not e:find("interrupted") then
+      local ok, t = pcall(debug.traceback, e, 2)
+      ctl.tb = ok and t or nil
+    end
+    return e
+  end, "run", "auto")
+end
+
+
+local function rawComp(n)
+  if component.isAvailable(n) then local ok, p = pcall(function() return component[n] end); if ok then return p end end
+  return nil
+end
+local function readPos()
+  local f = io.open(DIR .. "/pos.dat", "r")
+  if not f then return nil end
+  local s = f:read("*a") or ""; f:close()
+  local x, z, fc = s:match("(%-?%d+)%s+(%-?%d+)%s+(%d+)")
+  return tonumber(x), tonumber(z), tonumber(fc)
+end
+local function writePos(x, z, f)
+  local h = io.open(DIR .. "/pos.dat", "w")
+  if not h then diskFull(DIR .. "/pos.dat"); return end
+  local ok = h:write(string.format("%d %d %d 2", x, z, f)); h:close()
+  if not ok then diskFull(DIR .. "/pos.dat") end
+end
+local function loadTestLib()
+  local fn = loadfile(DIR .. "/farm_test.lua")
+  if not fn then return nil end
+  local ok, m = pcall(fn)
+  return ok and m or nil
+end
+-- ПОЗИЦИЯ ПОСЛЕ СБОЯ: если по файлу робот дома — проверить, что под ним зарядка и он смотрит к полю;
+-- если он над сундуком — найти зарядку вдоль ряда сундуков. Не нашёл — стоп и проблема на ПК.
+local function recoverHome()
+  local x, z, f = readPos()
+  if x and (x ~= 0 or z ~= 0) then return true end          -- в поле: программа робота сама вернётся домой
+  local TM = loadTestLib()
+  if not TM then return true end
+  local ok, res, why, nf = pcall(TM.homeCheck, { R = require("robot"), GEO = rawComp("geolyzer"), IC = rawComp("inventory_controller"), f = f or 0 })
+  if not ok then
+    if tostring(res):find("interrupted") then error(res, 0) end
+    jAdd({ m = "проверка дома: " .. tostring(res), v = "lag" })
+    return true
+  end
+  if res then
+    if nf then writePos(0, 0, nf) end
+    ctl.home = nil
+    if why ~= "дом и направление верны" then
+      logLine("Позиция после сбоя: " .. tostring(why) .. ".")
+      jAdd({ m = "позиция после сбоя: " .. tostring(why), v = "lag", fix = "Ничего: робот сам нашёл дом." })
+    end
+    return true
+  end
+  ctl.home = why
+  jAdd({ m = tostring(why), v = "field", fix = "Поставьте робота над зарядкой лицом к полю и запустите снова (РЕЖИМ И ЗАПУСК → ПРОДОЛЖИТЬ)." })
+  logLine("!! Робот потерял дом: " .. tostring(why) .. ". Поставьте его над зарядкой лицом к полю.")
+  return false
+end
+
+local function pingPc()
+  if not net or not pc.addr then return false end
+  ctl.pongN = (ctl.pongN or 0) + 1
+  local k, t0 = ctl.pongN, now()
+  send("png", { i = k })
+  while now() - t0 < 5 do
+    if ctl.pong == k then return true, math.floor((now() - t0) * 1000) end
+    if safePull(0.1) == "interrupted" then error("interrupted", 0) end
+  end
+  return false
+end
+runTestNow = function()
+  ctl.testReq = false
+  local TM = loadTestLib()
+  if not TM or not E then return end
+  ctl.testing, ctl.testPct, ctl.testTxt = true, 0, "начало"
+  stDirty = true; pump()
+  local L = cur.L
+  local c = { R = require("robot"), GEO = rawComp("geolyzer"), IC = rawComp("inventory_controller"),
+    L = (L and L.goP and L.pos) and L or nil, home = POS.home,
+    sleep = waitNet,
+    progress = function(p, t) ctl.testPct, ctl.testTxt = p, t; stDirty = true; pump() end,
+    ping = pingPc, E = E, J = jLoad(),
+    disk = function() local f = UPD and UPD.freeSpace(DIR); return f and math.floor(f / 1024) or nil end,
+    mem = function() return math.floor(computer.freeMemory() / 1024) end,
+    energy = function() return math.floor(computer.energy() / math.max(1, computer.maxEnergy()) * 100 + 0.5) end,
+    chestsNeed = (kind == "max") and 3 or 4, side = (kind ~= "max"), nowReal = N.realNow(DIR) or 0 }
+  if not c.L then local x, z = readPos(); c.atHome = (x == nil) or (x == 0 and z == 0) end
+  local ok, r = pcall(TM.run, c)
+  ctl.testing = false
+  if not ok then
+    if tostring(r):find("interrupted") then error(r, 0) end
+    r = { v = "prog", verdict = "Тест не закончился: " .. tostring(r), lines = {} }
+  end
+  cfg.lastTest = { t = N.realNow(DIR), v = r.v, verdict = r.verdict, lines = r.lines }
+  saveCfg()
+  logLine("ТЕСТ ОШИБОК: " .. tostring(r.verdict))
+  if pcOnline() then pcall(send, "tst", cfg.lastTest) end
+  stDirty = true; pump()
+end
+
+-- СБРОС ДО ЗАВОДСКИХ: удалить ВСЁ в /home (ic2farm, старые программы, журналы, .shrc), выключить «будильник»,
+-- перезагрузиться. OpenOS (/bin, /lib, /boot ...) не трогается — робот загрузится как новый, установщик работает.
+local function rmAll(p)
+  if fs.isDirectory(p) then
+    local names = {}
+    for n in fs.list(p) do names[#names + 1] = (n:gsub("/$", "")) end
+    for _, n in ipairs(names) do rmAll(p .. "/" .. n) end
+  end
+  pcall(fs.remove, p)
+end
+local function factoryReset()
+  pcall(function() component.modem.setWakeMessage("") end)
+  pcall(function() if net then net:close() end end)
+  local names = {}
+  for n in fs.list("/home") do names[#names + 1] = (n:gsub("/$", "")) end
+  for _, n in ipairs(names) do rmAll("/home/" .. n) end
+  for _, p in ipairs({ "/home/.shrc", "/home/farm", "/home/max", "/home/crops", "/home/auto", "/home/cnet", "/home/duo" }) do
+    if fs.exists(p) then rmAll(p) end
+  end
+  realPrint("Робот очищен (всё в /home удалено). Перезагрузка...")
+  computer.shutdown(true)
+end
+local function shellInfo(note)
+  local man = UPD and UPD.readManifest(DIR)
+  return { shell = { dir = DIR, name = cfg.name, kind = kind, mode = cfg.mode, mv = man and man.v or VERSION, note = note, range = cfg.range, pc = cfg.pc } }
 end
 
 local function goHome()
@@ -1174,15 +1706,6 @@ local function crashNote(e)
   end)
 end
 
-local function safePull(t)
-  local ok, e = pcall(event.pull, t)
-  if not ok then
-    if tostring(e):find("interrupted") then return "interrupted" end
-    error(e, 0)
-  end
-  return e
-end
-
 local function runJob()
   local fails, lastFail = 0, -1e9
   -- на время работы своя копия библиотеки не нужна (память робота): программа загрузит свою
@@ -1192,7 +1715,24 @@ local function runJob()
   while cfg.job.running do
     ctl.state = "run"; ctl.lastErr = nil; ctl.note = nil
     stDirty = true; pump()
+    ctl.pause = cfg.paused and true or false
+    if ctl.uncertain then
+      ctl.uncertain = false
+      if not recoverHome() then cfg.job.running = false; ctl.note = "Робот потерял дом"; saveCfg(); break end
+    end
     local ok, err = runProgramOnce()
+    if ctl.hard then
+      -- ЖЁСТКАЯ ОСТАНОВКА: долететь домой, если это быстро и безопасно (не дольше 40 с), и выйти
+      cfg.job.running = false
+      if not ctl.reset then
+        ctl.parking, ctl.parkUntil = true, now() + 40
+        goHome()
+        ctl.parking = false
+      end
+      ctl.note = "ОСТАНОВЛЕН ВРУЧНУЮ"
+      logLine("Программа робота прервана (ЖЁСТКАЯ ОСТАНОВКА).")
+      break
+    end
     if ctl.nowFired then goHome() end
     local st = cur.st
     if st then idle.st = st end
@@ -1235,7 +1775,9 @@ local function runJob()
         fails = fails + 1
         lastFail = computer.uptime()
         crashNote(err)
-        ctl.lastErr = N.cutU(err, 200)
+        local je = jAdd({ m = err, tb = ctl.tb, w = "программа робота упала" })
+        ctl.lastErr = N.cutU(err .. ((je and je.at) and (" [" .. je.at .. "]") or ""), 200)
+        ctl.uncertain = true
         local wait = (fails > 10) and 120 or 15
         logLine("Сбой программы: " .. err)
         logLine("Перезапуск через " .. wait .. " с.")
@@ -1244,7 +1786,7 @@ local function runJob()
         ctl.state = "restart"
         ctl.restartAt = computer.uptime() + wait
         stDirty = true; pump()
-        while cfg.job.running and computer.uptime() < ctl.restartAt do
+        while cfg.job.running and not ctl.hard and computer.uptime() < ctl.restartAt do
           if safePull(0.5) == "interrupted" then
             cfg.job.running = false
             ctl.note = "Остановлен на роботе (Ctrl+Alt+C)"
@@ -1307,6 +1849,7 @@ local function help()
   print("farm rename           — сменить имя робота")
   print("farm newpc            — забыть свой ПК (для обновлений)")
   print("farm autostart on|off — пульт сам при включении робота")
+  print("farm reset            — СБРОС ДО ЗАВОДСКИХ (удалить всё в /home)")
 end
 
 local function main()
@@ -1332,9 +1875,31 @@ local function main()
     if n then cfg.name = n; saveCfg(); print("Имя: " .. n) end
     return
   end
+  if cmd == "reset" then
+    print("СБРОС ДО ЗАВОДСКИХ: будет удалено ВСЁ в /home (ic2farm, старые программы, журналы, автозапуск).")
+    print("OpenOS остаётся — потом робот как новый, ic2farm можно поставить заново.")
+    io.write("Для подтверждения введите слово СБРОС (или RESET): ")
+    local ok, s = pcall(io.read)
+    s = ok and trim(s) or ""
+    if s == "СБРОС" or s == "сброс" or s:upper() == "RESET" then setMode(cfg.mode or "disc9"); factoryReset() end
+    print("Отменено.")
+    return
+  end
+  if not AUTO then cfg.manual = nil; saveCfg() end         -- farm на роботе — снова под управлением ПК
   if cmd ~= nil and not AUTO then help(); return end
 
   setMode(cfg.mode or "disc9")
+  -- старый автозапуск (MAX run.lua и т.п.) мешает: отключить строку в /home/.shrc (файлы программ не трогаем)
+  local oldLines = {}
+  pcall(function()
+    local h = io.open("/home/.shrc", "r")
+    if h then for l in h:lines() do if isOldAuto(l) then oldLines[#oldLines + 1] = trim(l) end end; h:close() end
+  end)
+  if #oldLines > 0 then pcall(setAutostart, true) end
+  if AUTO and cfg.manual then
+    print("ic2farm: робот остановлен вручную (ЖЁСТКАЯ ОСТАНОВКА). Запуск: farm")
+    return shellInfo("ОСТАНОВЛЕН ВРУЧНУЮ")
+  end
   if not fs.exists(P.main) then
     print("Нет файлов ic2farm (" .. P.main .. "). Переустановите: install_ic2farm.lua")
     return
@@ -1350,6 +1915,8 @@ local function main()
   end
   if component.isAvailable("modem") then
     net = N.new(component.modem, cfg.range)
+    -- «будильник»: если робот выключится (сбой/разряд), ПК разбудит его по сети
+    pcall(component.modem.setWakeMessage, N.WAKE, true)
   end
   if not net and not cfg.job.running and not AUTO then
     print("Нет сетевой карты. Вставь в робота беспроводную сетевую карту (Wireless Network Card).")
@@ -1371,7 +1938,15 @@ local function main()
     if fl then ctl.updRes = "обновлён до " .. tostring(fl.v); logLine("Обновление до " .. tostring(fl.v) .. " работает.") end
   end
   loadIdle(true)
-  if cfg.job.running then logLine("Робот включился — продолжаю работу.") end
+  if #oldLines > 0 then
+    logLine("!! Отключил автозапуск старой программы: " .. table.concat(oldLines, ", ") .. " (файлы остались).")
+    realPrint("Отключён старый автозапуск: " .. table.concat(oldLines, ", "))
+  end
+  ctl.lastAct = now()
+  if cfg.job.running then
+    logLine("Робот включился — продолжаю работу.")
+    ctl.uncertain = true                 -- проверить дом (робот мог выключиться в пути)
+  end
 
   local timer = event.timer(1, onTimer, math.huge)
   event.listen("modem_message", onModem)
@@ -1383,27 +1958,50 @@ local function main()
     pcall(OB.save)
     pcall(saveCfg)
   end
-  local ok, err = pcall(function()
+  local tb
+  local ok, err = xpcall(function()
     if net then pcall(send, "st", statusBody(), nil) end   -- объявиться всем ПК
     while true do
       markGoodLater(now())
       if ctl.updNow then ctl.updNow = false; applyUpdate() end
       if ctl.reboot then pcall(OB.save); saveCfg(); computer.shutdown(true) end
+      if ctl.exit then return end
       if cfg.job.running then runJob() end
+      if ctl.exit then return end
+      if ctl.testReq and not cfg.job.running then
+        local okT, e = pcall(runTestNow)
+        if not okT and not tostring(e):find("interrupted") then error(e, 0) end
+      end
       if redraw or lastLink ~= pcOnline() then drawIdle() end
-      if safePull(0.5) == "interrupted" then return end
+      if safePull(0.5) == "interrupted" then ctl.exit = "ctrlc"; return end
+      ctl.lastAct = now()
       pump()
     end
+  end, function(e)
+    if type(e) == "string" then local okT, t = pcall(debug.traceback, e, 2); tb = okT and t or nil end
+    return e
   end)
+  if ctl.exit == "hard" or ctl.exit == "ctrlc" then
+    cfg.manual = true
+    stDirty = true
+    pcall(sendStatus)
+  end
   cleanup()
   pcall(function() require("term").clear() end)
+  if ctl.exit == "reset" then factoryReset(); return end
   if not ok then
     print("Ошибка пульта: " .. tostring(err))
     crashNote("пульт: " .. tostring(err))
-    if AUTO then error(err, 0) end
+    jAdd({ m = err, tb = tb, w = "пульт робота упал" })
+    if AUTO then error({ farm = true, m = tostring(err) }, 0) end
+  elseif ctl.exit == "hard" then
+    print("ЖЁСТКАЯ ОСТАНОВКА с ПК. Программа робота выключена.")
+    print("Запустить снова: farm  (или кнопка «ВКЛЮЧИТЬ ПРОГРАММУ» на ПК)")
+    return shellInfo("ОСТАНОВЛЕН ВРУЧНУЮ")
   else
     print("Пульт выключен. Снова: farm")
+    return shellInfo("остановлен на роботе (Ctrl+Alt+C)")
   end
 end
 
-main()
+return main()

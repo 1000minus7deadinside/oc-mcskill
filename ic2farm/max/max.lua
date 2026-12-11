@@ -25,7 +25,7 @@ local VERSION = L.VERSION
 local GOAL_GR, GOAL_GA, GOAL_RE = 31, 31, 1
 
 local DEF = {
-  pos = { home = { 0, 0 }, supply = { 0, 1 }, input = { 0, 1 }, output = { 0, 2 }, trash = { 0, 3 } },
+  pos = { home = { 0, 0 }, supply = { 0, 1 }, input = { 0, 1 }, output = { 0, 2 }, trash = { 0, 3 }, store = { 0, 4 } },
   startSeeds = 5, goalCopies = 2, copyWait = 30, spares = 3, safeGrowth = 23, matureTimeout = 120,
   useWeedEx = true, fertilize = true, fertLow = 30, exLow = 40, sticksKeep = 96, produce = "trash",
   lapPause1 = 3, lapPause2 = 0, chargeAt = 0.30, chargeTo = 0.95, homeEvery = 10,
@@ -480,8 +480,37 @@ local function chestHere(name)
   return true
 end
 local KEEPKIND = { stick = true, weedex = true, fert = true, hydr = true, trowel = true }
+-- КОПИЯ ЛУЧШЕГО СЕМЕНИ: лишний мешок (робот его выбросил бы) с генами лучше, чем уже лежит в сундуке 4 «Запас»,
+-- кладётся туда — страховка, если поле погибнет. Нужные роботу мешки не отдаются. Нет сундука 4 — пропуск.
+local function backupBest(keep)
+  if not (cfg.pos.store and st.target) then return end
+  local bestSlot, bestD
+  for slot, b in pairs(st.bags) do
+    if not keep[slot] and not b.goal and b.id == st.target and b.gr then
+      local d = dist(b, 2)
+      if not bestD or d < bestD then bestSlot, bestD = slot, d end
+    end
+  end
+  if not bestSlot then return end
+  if st.backup and dist(st.backup, 2) <= bestD then return end
+  local b = st.bags[bestSlot]
+  goPos("store")
+  if not L.chestSize() then
+    if not st.noStore then st.noStore = true; L.log("Нет сундука 4 «Запас» — копию лучшего семени не сохраняю (сундук не обязателен).") end
+    return
+  end
+  st.noStore = nil
+  local n = L.dumpTo(function(stk, slot) return slot == bestSlot end, function(slot) st.bags[slot] = nil end)
+  if n and n > 0 then
+    st.backup = { id = b.id, gr = b.gr, ga = b.ga, re = b.re }
+    L.log(string.format("Копия лучшего семени %d/%d/%d -> сундук 4 «Запас» (страховка).", b.gr, b.ga, b.re))
+    save()
+  end
+end
 local function dumpTrash()
   local keep = keepSet()
+  local okB, eB = pcall(backupBest, keep)
+  if not okB and tostring(eB):find("interrupted") then error(eB, 0) end
   local toOut = cfg.produce == "output"
   goPos("trash")
   if not chestHere("trash") then return end
@@ -971,7 +1000,7 @@ if not st.target then
   if cmd == "run" then print("Культура не выбрана. Введи: max"); return end
   if not chooseTarget() then return end
 end
-local ok, err = pcall(runLoop)
+local ok, err = xpcall(runLoop, FARM_ONERR or function(e) return e end)   -- FARM_ONERR: место ошибки для журнала
 save()
 if not ok then
   err = tostring(err)

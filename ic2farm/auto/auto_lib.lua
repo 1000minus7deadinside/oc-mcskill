@@ -7,6 +7,8 @@ local computer = require("computer")
 local sides = require("sides")
 local event = require("event")
 local serialization = require("serialization")
+-- запись на диск не удалась (диск полон): сообщить пульту ic2farm (FARM_DISKFULL), если он есть
+local function diskFail(p) if FARM_DISKFULL then pcall(FARM_DISKFULL, p) end end
 
 local L = {}
 L.HOME = FARM_HOME or "/home/farm"
@@ -15,7 +17,7 @@ L.STATE = L.DIR .. "/auto_state.dat"
 L.LOG = L.DIR .. "/auto.log"
 L.POS = FARM_POS or (L.HOME .. "/pos.dat")
 L.MUT = L.DIR .. "/auto_mut.dat"
-L.VERSION = "1.0.1"
+L.VERSION = "1.1.0"
 L.TRAVEL = 2
 
 local function loadMod(name)
@@ -94,7 +96,7 @@ function L.log(msg)
       pcall(fs.remove, L.LOG .. ".old"); pcall(fs.rename, L.LOG, L.LOG .. ".old")
     end
     local f = io.open(L.LOG, "a")
-    if f then f:write(string.format("[%8.0f] %s\n", computer.uptime(), msg)); f:close() end
+    if f then local w = f:write(string.format("[%8.0f] %s\n", computer.uptime(), msg)); f:close(); if not w then diskFail(L.LOG) end else diskFail(L.LOG) end
   end)
 end
 -- сон; Q или Й — стоп после текущего обхода
@@ -134,9 +136,9 @@ local function writeTable(path, t)
   if not ok then L.log("не сохранить: " .. tostring(s)); return false end
   local tmp = path .. ".tmp"
   local f = io.open(tmp, "w")
-  if not f then return false end
+  if not f then diskFail(tmp); return false end
   local wok = f:write(s); f:close()
-  if not wok then return false end
+  if not wok then diskFail(tmp); return false end
   local fs = require("filesystem")
   pcall(fs.remove, path)
   if not fs.rename(tmp, path) then
@@ -368,7 +370,7 @@ end
 L.pos = { x = 0, z = 0, f = 0, h = 2 }
 function L.savePos()
   local f = io.open(L.POS, "w")
-  if f then f:write(string.format("%d %d %d %d", L.pos.x, L.pos.z, L.pos.f, L.pos.h)); f:close() end
+  if f then local w = f:write(string.format("%d %d %d %d", L.pos.x, L.pos.z, L.pos.f, L.pos.h)); f:close(); if not w then diskFail(L.POS) end else diskFail(L.POS) end
 end
 function L.loadPos()
   local f = io.open(L.POS, "r")

@@ -6,12 +6,13 @@ local serialization = require("serialization")
 local computer = require("computer")
 
 local N = {}
-N.VERSION = "1.0.0"
+N.VERSION = "1.1.0"
 N.PORT = 4713
 N.PROTO = "IC2FARM"
 N.MAXP = 6000        -- байт данных в одном пакете (лимит OC 8192 на весь пакет)
 N.MAXPARTS = 40      -- больше частей не собираем (защита памяти)
 N.ONLINE = 20        -- секунд тишины — «нет связи»
+N.WAKE = "ic2farm-wake"   -- «будильник» по сети (Wake-on-LAN): выключенный робот с этим словом включится сам
 
 function N.ser(t)
   local ok, s = pcall(serialization.serialize, t)
@@ -142,6 +143,13 @@ function N.new(modem, strength)
 end
 
 function Net:close() pcall(self.modem.close, N.PORT) end
+
+-- разбудить выключенный компьютер (робот сам задал N.WAKE через modem.setWakeMessage). to = nil — всех рядом
+function Net:wake(to)
+  local ok
+  if to then ok = pcall(self.modem.send, to, N.PORT, N.WAKE) else ok = pcall(self.modem.broadcast, N.PORT, N.WAKE) end
+  return ok
+end
 
 function Net:raw(to, ...)
   self.sent = self.sent + 1

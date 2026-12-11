@@ -8,7 +8,8 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 ROLES = {
     "boot.lua": "b",
     "farm_update.lua": "pr", "farm_net.lua": "pr", "crops_data.lua": "pr", "auto_plan.lua": "pr",
-    "farm_robot.lua": "r", "farm_check.lua": "r",
+    "farm_err.lua": "pr",
+    "farm_robot.lua": "r", "farm_check.lua": "r", "farm_shell.lua": "r", "farm_test.lua": "r",
     "max/max.lua": "r", "max/max_lib.lua": "r", "auto/auto.lua": "r", "auto/auto_lib.lua": "r",
     "farm_pc.lua": "p", "farm_core.lua": "p", "farm_ui.lua": "p", "farm_tips.lua": "p", "farm_field.lua": "p",
 }

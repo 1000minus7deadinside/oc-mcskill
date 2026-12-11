@@ -1,13 +1,21 @@
--- farm_core.lua : ic2farm — ядро ПК без экрана: список роботов, приём журналов, команды, рассылка обновлений.
+-- farm_core.lua : ic2farm — ядро ПК без экрана: список роботов, приём журналов, команды, рассылка обновлений,
+-- сторож (будит молчащих роботов по сети), тревога (робот стоит больше 5 минут), журнал ошибок, побочные семена, прогноз.
 -- (основа — cn_core из crops_net 1.1.0)
 -- OpenComputers 1.7.10, Lua 5.2.
 local computer = require("computer")
 local fs = require("filesystem")
 local serialization = require("serialization")
 
-return function(N)
+return function(N, E)
 local C = {}
 C.__index = C
+C.LOGKEEP = 200          -- обычный журнал робота на ПК: последние 200 строк
+C.LOGKEEP_LOW = 80       -- диск ПК почти полон: меньше
+C.ERRKEEP = 100
+C.ERRKEEP_LOW = 30
+C.LOWKB = 96             -- «диск ПК почти полон», если свободно меньше
+C.ALARM = 300            -- тревога: 5 минут
+C.TOTALKB = 640          -- общий потолок: журналы + журналы ошибок + побочные семена всех роботов на диске ПК
 
 local function readTable(p)
   for _, path in ipairs({ p, p .. ".tmp" }) do
@@ -26,7 +34,8 @@ local function writeTable(p, t)
   local tmp = p .. ".tmp"
   local f = io.open(tmp, "w")
   if not f then return false end
-  f:write(s); f:close()
+  local ok = f:write(s); f:close()
+  if not ok then pcall(fs.remove, tmp); return false end
   if fs.exists(p) then fs.remove(p) end
   return fs.rename(tmp, p)
 end
@@ -38,7 +47,8 @@ local MODES = { disc3 = true, max3 = true, disc9 = true }
 -- o = { dir = "/home/farm", net = объект N.new (или nil) }
 function C.new(o)
   local self = setmetatable({ dir = o.dir, net = o.net, rt = {}, cmds = {}, dirty = false, savedAt = 0, hiAt = -1e9,
-    changed = true, logGen = {}, seq = 0, upd = {} }, C)
+    changed = true, logGen = {}, seq = 0, upd = {}, logN = {}, beepN = 0, diskErr = nil, diskLow = false, diskAt = -1e9,
+    fcAt = -1e9, wokeAll = false }, C)
   local cfg = readTable(self.dir .. "/pc.cfg") or {}
   if type(cfg.robots) ~= "table" then cfg.robots = {} end
   if type(cfg.order) ~= "table" then cfg.order = {} end
@@ -58,15 +68,39 @@ function C.new(o)
   end
   cfg.co = co
   self.cfg = cfg
-  if not fs.exists(self.dir .. "/logs") then fs.makeDirectory(self.dir .. "/logs") end
+  for _, d in ipairs({ "/logs", "/errs", "/side" }) do
+    if not fs.exists(self.dir .. d) then fs.makeDirectory(self.dir .. d) end
+  end
+  -- 1.0.0 хранил по 3 старых файла журнала на робота (до 256 КБ) — теперь только последние 200 строк
+  for a in pairs(cfg.robots) do
+    for i = 1, 9 do local p = self:logPath(a, i); if fs.exists(p) then pcall(fs.remove, p) end end
+  end
   return self
 end
 
 function C:now() return computer.uptime() end
 function C:save(force)
   if not force and not self.dirty then return end
-  if writeTable(self.dir .. "/pc.cfg", self.cfg) then self.dirty = false end
+  if writeTable(self.dir .. "/pc.cfg", self.cfg) then self.dirty = false else self:diskFail(self.dir .. "/pc.cfg") end
   self.savedAt = self:now()
+end
+-- запись на диск ПК не удалась / удалась
+function C:diskFail(p)
+  if not self.diskErr then self.changed = true end
+  self.diskErr = { at = self:now(), path = tostring(p) }
+end
+function C:diskOk() if self.diskErr then self.diskErr = nil; self.changed = true end end
+-- свободно на диске ПК (КБ) или nil
+function C:freeKB()
+  local ok, proxy = pcall(fs.get, self.dir)
+  if not ok or not proxy then return nil end
+  local okT, total = pcall(proxy.spaceTotal)
+  local okU, used = pcall(proxy.spaceUsed)
+  if okT and okU and tonumber(total) and tonumber(used) then return math.floor((total - used) / 1024) end
+end
+function C:beep(freq, dur)
+  self.beepN = self.beepN + 1
+  pcall(computer.beep, freq or 1000, dur or 0.2)
 end
 function C:touch() self.dirty = true; self.changed = true end
 
@@ -139,29 +173,59 @@ function C:logPath(addr, i)
   return p
 end
 function C:logFiles(addr)
-  local t = {}
-  for i = 0, self.cfg.logKeep do if fs.exists(self:logPath(addr, i)) then t[#t + 1] = i end end
-  return t
+  if fs.exists(self:logPath(addr, 0)) then return { 0 } end
+  return {}
 end
-function C:writeLog(addr, lines)
+function C:logKeepN() return self.diskLow and C.LOGKEEP_LOW or C.LOGKEEP end
+function C:logCount(addr)
+  local n = self.logN[addr]
+  if n then return n end
+  n = 0
+  local f = io.open(self:logPath(addr, 0), "r")
+  if f then for _ in f:lines() do n = n + 1 end; f:close() end
+  self.logN[addr] = n
+  return n
+end
+-- оставить в файле журнала только последние keep строк
+function C:trimLog(addr, keep)
   local p = self:logPath(addr, 0)
-  local add = 0
-  for _, l in ipairs(lines) do add = add + #l + 1 end
-  local size = fs.exists(p) and (fs.size(p) or 0) or 0
-  if size > 0 and size + add > self.cfg.logSize then
-    -- ротация: .log -> .1 -> .2 ... (самый старый удаляется)
-    local keep = self.cfg.logKeep
-    if fs.exists(self:logPath(addr, keep)) then fs.remove(self:logPath(addr, keep)) end
-    for i = keep - 1, 0, -1 do
-      if fs.exists(self:logPath(addr, i)) then fs.rename(self:logPath(addr, i), self:logPath(addr, i + 1)) end
-    end
-    self.logGen[addr] = (self.logGen[addr] or 0) + 1000   -- файл сменился
-  end
-  local f = io.open(p, "a")
-  if not f then return false end
-  f:write(table.concat(lines, "\n") .. "\n")
+  local f = io.open(p, "r")
+  if not f then return end
+  local t = {}
+  for l in f:lines() do t[#t + 1] = l end
   f:close()
+  if #t <= keep then self.logN[addr] = #t; return end
+  local w = io.open(p .. ".tmp", "w")
+  if not w then self:diskFail(p); return end
+  local ok = w:write(table.concat(t, "\n", #t - keep + 1, #t) .. "\n"); w:close()
+  if not ok then pcall(fs.remove, p .. ".tmp"); self:diskFail(p); return end
+  fs.remove(p); fs.rename(p .. ".tmp", p)
+  self.logN[addr] = keep
+  self.logGen[addr] = (self.logGen[addr] or 0) + 1000   -- файл сменился
+end
+-- строки журнала в памяти пульта (последние 200) — экран ЛОГ работает, даже если на диск не пишется
+function C:memLog(addr, lines)
+  local r = self:rtOf(addr)
+  r.mem = r.mem or {}
+  for _, l in ipairs(lines) do r.mem[#r.mem + 1] = l end
+  while #r.mem > C.LOGKEEP do table.remove(r.mem, 1) end
+  r.memGen = (r.memGen or 0) + 1
+end
+-- дописать строки; false — диск ПК не принял (строки остались только в памяти)
+function C:writeLog(addr, lines, noMem)
+  if not noMem then self:memLog(addr, lines) end
+  local p = self:logPath(addr, 0)
+  local f = io.open(p, "a")
+  if not f then self:diskFail(p); return false end
+  local ok = f:write(table.concat(lines, "\n") .. "\n")
+  f:close()
+  if not ok then self:diskFail(p); return false end
   self.logGen[addr] = (self.logGen[addr] or 0) + 1
+  local n = self:logCount(addr) + #lines
+  self.logN[addr] = n
+  local keep = self:logKeepN()
+  if n > keep + 40 then self:trimLog(addr, keep) end
+  self:diskOk()
   return true
 end
 -- служебная строка в журнал робота (время ПК)
@@ -172,25 +236,36 @@ end
 function C:onLog(from, rec, b)
   local ep = N.str(b.ep, 40)
   if not ep or type(b.l) ~= "table" then return end
-  if rec.ep ~= ep then
-    if rec.ep then self:note(from, "Робот начал журнал заново (переустановка или новый буфер).") end
-    rec.ep = ep; rec.last = 0; self:touch()
-  end
+  -- новая «эпоха» (робот перезагрузился — номера строк с 1): принимаем заново, ничего не теряем
+  if rec.ep ~= ep then rec.ep = ep; rec.last = 0; self:touch() end
+  local rt = self:rtOf(from)
+  if rt.memEp ~= ep then rt.memEp, rt.memS = ep, 0 end
   local last = tonumber(rec.last) or 0
-  local out = {}
+  local out, mem = {}, {}
+  local memS = rt.memS or 0
   for i = 1, math.min(#b.l, 200) do
     local e = b.l[i]
     local s = type(e) == "table" and N.num(e.s, 0) or nil
     if s and s > last then
       local m = N.str(e.m, 400) or ""
-      out[#out + 1] = N.fmtTime(N.num(e.t, 0), self.cfg.tz) .. "  " .. m
+      local line = N.fmtTime(N.num(e.t, 0), self.cfg.tz) .. "  " .. m
+      out[#out + 1] = line
+      if s > memS then mem[#mem + 1] = line; memS = s end
       last = s
     end
   end
   if #out > 0 then
     local dr = N.num(b.dr, 1)
-    if dr then table.insert(out, 1, N.fmtTime(N.realNow(self.dir), self.cfg.tz) .. "  [ПК] ... робот долго был без связи: " .. math.floor(dr) .. " строк журнала не сохранились (буфер робота переполнился)") end
-    self:writeLog(from, out)
+    if dr then
+      local l = N.fmtTime(N.realNow(self.dir), self.cfg.tz) .. "  [ПК] ... робот долго был без связи: " .. math.floor(dr) .. " строк журнала не сохранились (буфер робота переполнился)"
+      table.insert(out, 1, l); if #mem > 0 then table.insert(mem, 1, l) end
+    end
+    if #mem > 0 then self:memLog(from, mem); rt.memS = memS end
+    if not self:writeLog(from, out, true) then
+      -- диск ПК не принял: «принято» роботу не отвечаем — он пришлёт эти строки снова
+      self.changed = true
+      return
+    end
     rec.last = last
     self:touch()
   end
@@ -234,6 +309,10 @@ local function cleanStatus(b)
 end
 
 function C:handle(from, typ, b)
+  if self.gone and self.gone[from] then
+    if self:now() - self.gone[from] < 120 then return end
+    self.gone[from] = nil
+  end
   local rt = self:rtOf(from)
   if typ == "st" then
     local name = N.str(b.n, 40)
@@ -259,6 +338,28 @@ function C:handle(from, typ, b)
     rt.seen = self:now()
     rt.st = cleanStatus(b)
     rt.stAt = self:now()
+    local st = rt.st
+    -- «ОСТАНОВЛЕН ВРУЧНУЮ» помнится и после перезагрузки ПК: сторож такого робота не будит
+    local man = (st.s == "manual") or nil
+    if rec.man ~= man then rec.man = man; self:touch() end
+    local pz = st.pz and true or nil
+    if rec.pz ~= pz then rec.pz = pz; self:touch() end
+    if st.s == "run" or st.s == "restart" or st.s == "stopping" or st.s == "pause" or st.s == "test" then rec.run = true
+    elseif st.s == "idle" or st.s == "done" or st.s == "manual" then rec.run = nil end
+    -- подтянуть с робота новое: журнал ошибок, побочные семена, итог теста
+    if not st.sh then
+      local t = self:now()
+      if E and st.je and st.je ~= rt.jeSeen and t - (rt.jeAsk or -1e9) > 10 and not self:pendingCmd(from, "errs") then
+        rt.jeAsk = t; self:cmd(from, "errs", {})
+      end
+      local sk = tostring(st.sd) .. "|" .. tostring(st.se)
+      if st.sd and sk ~= rt.sdSeen and t - (rt.sdAsk or -1e9) > 10 and not self:pendingCmd(from, "side") then
+        rt.sdAsk = t; self:cmd(from, "side", {})
+      end
+      if st.tt and st.tt ~= rt.ttSeen and t - (rt.ttAsk or -1e9) > 10 and not self:pendingCmd(from, "tres") then
+        rt.ttAsk = t; self:cmd(from, "tres", {})
+      end
+    end
     if not wasOn then
       self.changed = true
       if rt.lost then self:note(from, "Связь с роботом восстановлена."); rt.lost = nil end
@@ -360,6 +461,49 @@ function C:handle(from, typ, b)
       say = N.str(b.say, 300), err = N.str(b.err, 200), stk = stk, prepDone = b.prepDone and true or false }
     rt.plnAt = self:now()
     self.changed = true
+  elseif typ == "er" then                      -- журнал ошибок робота (копия на ПК)
+    rt.seen = self:now()
+    if not E or not self.cfg.robots[from] or type(b.l) ~= "table" then return end
+    local list = {}
+    for i = 1, math.min(#b.l, 100) do
+      local e = b.l[i]
+      if type(e) == "table" and N.num(e.id) then
+        list[#list + 1] = { id = N.num(e.id), t = N.num(e.t, 0), m = N.str(e.m, 300), at = N.str(e.at, 80), v = N.str(e.v, 10),
+          fix = N.str(e.fix, 300), w = N.str(e.w, 80), n = N.num(e.n, 1), rc = e.rc and true or nil, tb = N.str(e.tb, 600) }
+      end
+    end
+    local J = self:errsOf(from)
+    E.merge(J, list)
+    E.trim(J, self.diskLow and C.ERRKEEP_LOW or C.ERRKEEP)
+    if N.num(b.seq) then rt.jeSeen = N.num(b.seq) end
+    if b.all then rt.jeSeen = rt.st and rt.st.je or rt.jeSeen end
+    self:saveErrs(from)
+    self.changed = true
+  elseif typ == "sd" then                      -- ПОБОЧНЫЕ СЕМЕНА
+    rt.seen = self:now()
+    if not self.cfg.robots[from] or type(b.l) ~= "table" then return end
+    local l = {}
+    for i = 1, math.min(#b.l, 60) do
+      local e = b.l[i]
+      if type(e) == "table" and N.str(e.id, 60) then
+        l[#l + 1] = { id = N.str(e.id, 60), ru = N.str(e.ru, 40), t = N.num(e.t, 0), last = N.num(e.last, 0), c = N.num(e.c, 0) or 0,
+          n = N.num(e.n, 0) or 0, tr = N.num(e.tr, 0) or 0, gr = N.num(e.gr), ga = N.num(e.ga), re = N.num(e.re), ch = N.num(e.ch) }
+      end
+    end
+    rt.side = { l = l, ep = N.num(b.ep, 0) or 0, md = N.str(b.md, 10), tg = N.str(b.tg, 60), total = N.num(b.total, 0) or 0 }
+    rt.sdSeen = tostring(#l) .. "|" .. tostring(rt.side.ep)
+    if not writeTable(self:sidePath(from), rt.side) then self:diskFail(self:sidePath(from)) end
+    self.changed = true
+  elseif typ == "tst" then                     -- итог «ТЕСТ ОШИБОК»
+    rt.seen = self:now()
+    local lines = {}
+    if type(b.lines) == "table" then for i = 1, math.min(#b.lines, 30) do lines[#lines + 1] = N.str(b.lines[i], 120) or "" end end
+    rt.tst = { t = N.num(b.t, 0), v = N.str(b.v, 10), verdict = N.str(b.verdict, 200), lines = lines }
+    rt.ttSeen = rt.tst.t
+    self.changed = true
+  elseif typ == "png" then                     -- робот проверяет связь (тест)
+    rt.seen = self:now()
+    if self.net then self.net:send(from, "pong", { i = N.num(b.i) }) end
   elseif typ == "info" then
     rt.seen = self:now()
     local rec = self.cfg.robots[from]
@@ -474,17 +618,228 @@ end
 function C:remove(addr)
   self.cfg.robots[addr] = nil
   for i = #self.cfg.order, 1, -1 do if self.cfg.order[i] == addr then table.remove(self.cfg.order, i) end end
-  for i = 0, self.cfg.logKeep + 1 do
+  for i = 0, 9 do
     local p = self:logPath(addr, i)
     if fs.exists(p) then fs.remove(p) end
   end
+  for _, p in ipairs({ self:errsPath(addr), self:sidePath(addr), self:logPath(addr, 0) .. ".tmp" }) do
+    if fs.exists(p) then pcall(fs.remove, p) end
+  end
+  self.logN[addr] = nil
   self.rt[addr] = nil
   for id, c in pairs(self.cmds) do if c.addr == addr then self.cmds[id] = nil end end
   self:touch(); self:save(true)
 end
 
+---------------------------------------------------------------- журнал ошибок и побочные семена (копии на ПК)
+function C:errsPath(addr) return self.dir .. "/errs/" .. self:logId(addr) .. ".dat" end
+function C:sidePath(addr) return self.dir .. "/side/" .. self:logId(addr) .. ".dat" end
+function C:errsOf(addr)
+  local r = self:rtOf(addr)
+  if not r.errs then
+    r.errs = (E and E.load(self:errsPath(addr), readTable)) or { l = {}, seq = 0 }
+  end
+  return r.errs
+end
+function C:saveErrs(addr)
+  local r = self:rtOf(addr)
+  if r.errs and not writeTable(self:errsPath(addr), r.errs) then self:diskFail(self:errsPath(addr)) end
+end
+function C:sideOf(addr)
+  local r = self:rtOf(addr)
+  if not r.side then
+    local t = readTable(self:sidePath(addr))
+    r.side = (type(t) == "table" and type(t.l) == "table") and t or { l = {}, ep = 0, total = 0 }
+  end
+  return r.side
+end
+
+-- СБРОС ДО ЗАВОДСКИХ: только главный владелец; робот стирает себя, ПК забывает робота
+function C:factoryReset(addr, who, cb)
+  if not self:isMain(who) then if cb then cb(false, "Сброс может делать только главный владелец ПК.") end; return end
+  local rec = self.cfg.robots[addr]
+  if not rec then if cb then cb(false, "Нет такого робота.") end; return end
+  self:cmd(addr, "factory", {}, function(ok, msg)
+    if ok then
+      self:remove(addr)
+      self.gone = self.gone or {}
+      self.gone[addr] = self:now()        -- ещё 2 минуты не принимать от него запоздалые пакеты
+    end
+    if cb then cb(ok, msg) end
+  end)
+end
+
+---------------------------------------------------------------- прогноз «примерно Х ч»
+-- «сколько осталось» одним числом: чем меньше, тем ближе к цели (по лучшему семени и шагам плана)
+function C:progressValue(addr)
+  local rec = self.cfg.robots[addr]
+  local st = self:rtOf(addr).st
+  if not rec or not st then return nil end
+  local b = st.best
+  if rec.kind == "max" then
+    if type(b) ~= "table" or not b.gr then return nil end
+    return math.max(0, 31 - b.gr) + math.max(0, 31 - (b.ga or 0)) + math.max(0, (b.re or 0) - 1)
+  end
+  local v = 0
+  local g = (rec.info and type(rec.info.goal) == "table") and rec.info.goal or { gr = 23, ga = 31, re = 1 }
+  if type(b) == "table" and b.gr then
+    v = v + math.max(0, (g.gr or 23) - b.gr) + math.max(0, (g.ga or 31) - (b.ga or 0)) + math.max(0, (b.re or 0) - (g.re or 1))
+  else v = v + 60 end
+  if (st.nst or 0) > 0 then v = v + 30 * math.max(0, st.nst - (st.step or 1)) end
+  return v
+end
+function C:forecastSample(addr)
+  local rec = self.cfg.robots[addr]
+  local st = self:rtOf(addr).st
+  if not rec or not st or st.s ~= "run" then return end
+  local v = self:progressValue(addr)
+  if not v then return end
+  local key = tostring(rec.mode) .. "|" .. tostring(st.tg)
+  if rec.fcKey ~= key then rec.fcKey, rec.fc = key, {} end
+  rec.fc = rec.fc or {}
+  rec.fc[#rec.fc + 1] = { N.realNow(self.dir), v }
+  while #rec.fc > 48 do table.remove(rec.fc, 1) end
+  self:touch()
+end
+-- текст прогноза: «примерно 3 ч», «меньше 1 ч», «готово», «пока мало данных»
+function C:forecast(addr)
+  local rec = self.cfg.robots[addr]
+  local st = self:rtOf(addr).st
+  if not rec then return "пока мало данных" end
+  if st and st.s == "done" then return "готово" end
+  local fc = rec.fc
+  if type(fc) ~= "table" or #fc < 3 then return "пока мало данных" end
+  local a, z = fc[1], fc[#fc]
+  local span = (z[1] - a[1]) / 3600
+  if span < 0.5 then return "пока мало данных" end
+  if z[2] <= 0 then return "почти готово" end
+  local rate = (a[2] - z[2]) / span
+  if rate <= 0 then return "пока мало данных" end
+  local h = z[2] / rate
+  if h < 1 then return "меньше 1 ч" end
+  if h > 200 then return "больше 200 ч" end
+  return "примерно " .. (h < 10 and string.format("%.1f", math.floor(h * 2 + 0.5) / 2):gsub("%.0$", "") or tostring(math.floor(h + 0.5))) .. " ч"
+end
+
+---------------------------------------------------------------- тревога: робот стоит больше 5 минут
+function C:alarmOf(addr)
+  local rec = self.cfg.robots[addr]
+  if not rec then return nil end
+  local r = self:rtOf(addr)
+  local st = r.st or {}
+  if rec.man or rec.pz or st.s == "manual" or st.s == "pause" or st.s == "test" or st.pz then return nil end
+  local t = self:now()
+  if not self:online(addr) then
+    if rec.run and r.seen > -1e8 and t - r.seen > C.ALARM then return "нет связи больше 5 мин" end
+    return nil
+  end
+  local running = st.s == "run" or st.s == "restart" or st.s == "stopping"
+  if not running then return nil end
+  if (tonumber(st.ia) or 0) > C.ALARM then return "ничего не делает больше 5 мин (завис?)" end
+  if st.s == "restart" and r.badSince and t - r.badSince > C.ALARM then return "ошибка больше 5 мин" end
+  return nil
+end
+
+---------------------------------------------------------------- ТЕКУЩЕЕ СОСТОЯНИЕ: активные проблемы + «Что делать»
+-- addr = nil — проблемы ПК; иначе — робота (и ПК)
+function C:problems(addr)
+  local P = {}
+  local function add(txt, fix, red) P[#P + 1] = { txt = txt, fix = fix, red = red } end
+  if self.diskErr then add("Диск ПК полон — журналы не записываются (видно только последнее в памяти).",
+    "Удалите лишние файлы с диска ПК или поставьте диск больше. Старые журналы ПК обрезаются сами.", true)
+  elseif self.diskLow then add("Диск ПК почти полон (свободно " .. tostring(self.freeKBv or "?") .. " КБ, журналы роботов " .. tostring(self.usedKB or "?") .. " КБ).",
+    "Ничего страшного: старые строки журналов на ПК удаляются сами. Если мало места — освободите диск ПК.", false) end
+  if not addr then return P end
+  local rec = self.cfg.robots[addr]
+  if not rec then return P end
+  local r = self:rtOf(addr)
+  local st = r.st or {}
+  local al = self:alarmOf(addr)
+  if al then add("ТРЕВОГА: " .. al .. ".", "Подойдите к роботу. Если завис — «СТОП» или «ЖЁСТКАЯ ОСТАНОВКА», потом «ПУСК».", true) end
+  if not self:online(addr) then
+    if r.seen > -1e8 or rec.run then add("Нет связи с роботом.", "Чанк с роботом выгружен или робот выключен. ПК будит его сам; если не помогло — подойдите и включите робота.", true) end
+    return P
+  end
+  if st.s == "manual" then add("Робот остановлен вручную (в консоли #).", "Нажмите «ВКЛЮЧИТЬ ПРОГРАММУ» или наберите на роботе farm.", false) end
+  if st.dk then add("Диск робота полон — журнал/состояние не сохраняются.", "Удалите лишнее на роботе или поставьте диск больше (или «СБРОСИТЬ ДО ЗАВОДСКИХ» и установить заново).", true) end
+  if st.hm then add("Робот потерял дом: " .. tostring(st.hm), "Поставьте робота на клетку над зарядником (лицом к полю) и нажмите «ПУСК».", true) end
+  local running = st.s == "run" or st.s == "stopping"
+  if st.s == "restart" then add("Сбой программы: " .. tostring(st.err or "?"), "Робот перезапустится сам. Если повторяется — «ЖУРНАЛ ОШИБОК» и «ТЕСТ ОШИБОК».", true) end
+  if running and type(st.vf) == "table" and st.vf.ok == false then
+    add("Поле не готово: " .. tostring(type(st.vp) == "table" and st.vp[1] or "?"), "Откройте «ПОЛЕ» — там видно, что не так. Робот продолжит сам.", true)
+  end
+  if running and st.need then add("Робот ждёт: " .. tostring(st.need), "Положите это в сундук 1 «Всё для робота».", true) end
+  if running and st.bad then add(tostring(st.bad), "Исправьте на месте — робот продолжит сам.", true) end
+  if st.pz then add("Робот на паузе.", "Нажмите «ПРОДОЛЖИТЬ».", false) end
+  if st.tk and st.tk ~= "ok" and st.tv then add("Последний тест: " .. tostring(st.tv), "Посмотрите «ТЕСТ ОШИБОК» — там подробно.", false) end
+  return P
+end
+
 function C:tick()
   local t = self:now()
+  -- диск ПК: проверка раз в минуту
+  if t - self.diskAt >= 60 then
+    self.diskAt = t
+    local kb = self:freeKB()
+    self.freeKBv = kb
+    -- сколько занимают файлы роботов
+    local used = 0
+    for _, d in ipairs({ "/logs", "/errs", "/side" }) do
+      pcall(function() for n in fs.list(self.dir .. d) do used = used + (fs.size(self.dir .. d .. "/" .. n) or 0) end end)
+    end
+    self.usedKB = math.floor(used / 1024)
+    local low = (kb ~= nil and kb < C.LOWKB) or self.usedKB > (self.diskLow and C.TOTALKB * 0.6 or C.TOTALKB)
+    if low ~= self.diskLow then
+      self.diskLow = low; self.changed = true
+      if low then
+        for _, a in ipairs(self.cfg.order) do
+          self:trimLog(a, C.LOGKEEP_LOW)
+          local r = self:rtOf(a)
+          if r.errs and E then E.trim(r.errs, C.ERRKEEP_LOW); self:saveErrs(a) end
+        end
+      end
+    end
+  end
+  -- сторож: будит по сети молчащих роботов (кроме остановленных вручную и на паузе)
+  if self.net and self.net.wake then
+    if not self.wokeAll then
+      self.wokeAll = true
+      pcall(self.net.wake, self.net, nil)
+      for _, a in ipairs(self.cfg.order) do
+        local rec = self.cfg.robots[a]
+        if rec and not rec.man then pcall(self.net.wake, self.net, a) end
+        self:rtOf(a).wakeAt = t
+      end
+    end
+    for _, a in ipairs(self.cfg.order) do
+      local rec = self.cfg.robots[a]
+      local r = self:rtOf(a)
+      if rec and not rec.man and not rec.pz and not self:online(a) then
+        if t - (r.wakeAt or -1e9) >= 60 then
+          r.wakeAt = t
+          r.wakeN = (r.wakeN or 0) + 1
+          self.wakeN = (self.wakeN or 0) + 1
+          pcall(self.net.wake, self.net, a)
+          if r.wakeN == 1 and r.seen > -1e8 then self:note(a, "Робот молчит — бужу по сети (сторож). Если чанк выгружен — проснётся, когда чанк загрузится.") end
+        end
+      elseif self:online(a) then r.wakeN = 0 end
+    end
+  end
+  -- тревога и прогноз
+  for _, a in ipairs(self.cfg.order) do
+    local r = self:rtOf(a)
+    local st = r.st or {}
+    if st.s == "restart" and self:online(a) then r.badSince = r.badSince or t else r.badSince = nil end
+    local al = self:alarmOf(a)
+    if al then
+      if not r.alarm then r.alarm = al; self.changed = true; self:note(a, "!! ТРЕВОГА: " .. al) end
+      if not r.alarmBeep or t - r.alarmBeep >= 120 then r.alarmBeep = t; self:beep(600, 0.4) end
+    elseif r.alarm then r.alarm = nil; r.alarmBeep = nil; self.changed = true end
+  end
+  if t - self.fcAt >= 300 then
+    self.fcAt = t
+    for _, a in ipairs(self.cfg.order) do if self:online(a) then self:forecastSample(a) end end
+  end
   if self.net and t - self.hiAt >= 5 then
     self.hiAt = t
     self.net:send(nil, "hi", { v = N.VERSION })

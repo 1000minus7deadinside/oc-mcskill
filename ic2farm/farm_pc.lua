@@ -1,4 +1,4 @@
--- farm_pc.lua : ic2farm — ПРОГРАММА ПК (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.0.0
+-- farm_pc.lua : ic2farm — ПРОГРАММА ПК (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.1.0
 -- Пульт роботов IC2: режимы (3x3 вывод семян / 3x3 улучшение 31/31/1 / 9x9 вывод семян), культура,
 -- инструкция «Подготовьте поле» со схемой, проверка поля роботом, журнал, план, «Намутилось», обновление по сети.
 -- Запуск: farm          — пульт с кнопками (касание экрана). Обычно запускается сам при включении ПК.
@@ -29,7 +29,8 @@ local function mod(name, optional)
 end
 local N = mod("farm_net")
 local U = mod("farm_ui")
-local Core = mod("farm_core")(N)
+local E = mod("farm_err", true)        -- журнал ошибок (1.1.0)
+local Core = mod("farm_core")(N, E)
 local Tips = mod("farm_tips")
 local FF = mod("farm_field")
 local UPD = mod("farm_update", true)
@@ -136,6 +137,11 @@ local function robotState(addr)
   end
   local tg = st.tg and sname(st.tg) or nil
   local s = st.s
+  if s == "manual" then return "Остановлен вручную (консоль #)", COL.bad, COL.text end
+  if s == "test" then return "Идёт ТЕСТ ОШИБОК " .. tostring(st.tp or 0) .. "%", COL.sel, COL.text end
+  if st.pz or s == "pause" then return "На паузе" .. (tg and (": " .. tg) or ""), COL.warn, COL.black end
+  local al = core:alarmOf(addr)
+  if al then return "ТРЕВОГА: " .. al, COL.bad, COL.text end
   if waitsField(st) then return "Ждёт поле: " .. tostring(type(st.vp) == "table" and st.vp[1] or "поле не готово"), COL.warn, COL.black end
   if s == "run" and st.need then return "Ждёт: " .. tostring(st.need), COL.bad, COL.text end
   if s == "run" then return "Работает" .. (tg and (": " .. tg) or ""), COL.ok, COL.text end
@@ -151,7 +157,15 @@ local function statusLabel(addr)
   local st = core:rtOf(addr).st or {}
   local up = core.upd[addr]
   if up and up.state ~= "done" and up.state ~= "fail" then return "ОБНОВЛЯЕТСЯ", COL.sel, COL.text, up.msg end
-  if not core:online(addr) then return "НЕТ СВЯЗИ", GRAY, COL.black, nil end
+  local al = core:alarmOf(addr)
+  if not core:online(addr) then
+    if al then return "ТРЕВОГА", COL.bad, COL.text, al end
+    return "НЕТ СВЯЗИ", GRAY, COL.black, nil
+  end
+  if st.s == "manual" then return "ОСТАНОВЛЕН ВРУЧНУЮ", COL.bad, COL.text, "в консоли # — кнопка «ВКЛЮЧИТЬ ПРОГРАММУ»" end
+  if st.s == "test" then return "ТЕСТ", COL.sel, COL.text, "ТЕСТ ОШИБОК " .. tostring(st.tp or 0) .. "%: " .. tostring(st.tx or "") end
+  if st.pz or st.s == "pause" then return "ПАУЗА", COL.warn, COL.black, "нажмите «ПРОДОЛЖИТЬ»" end
+  if al then return "ТРЕВОГА", COL.bad, COL.text, al end
   if st.s == "restart" then return "ОШИБКА", COL.bad, COL.text, "сбой программы, перезапуск через " .. tostring(st.ra or "?") .. " с" end
   if waitsField(st) then return "ЖДЁТ ПОЛЕ", COL.warn, COL.black, tostring(type(st.vp) == "table" and st.vp[1] or "поле не готово") end
   if st.bad and isRunning(st) then return "ОШИБКА", COL.bad, COL.text, st.bad end
@@ -249,7 +263,9 @@ function S.main()
     draw = function()
       header("ic2farm — ПУЛЬТ РОБОТОВ IC2  v" .. MYV)
       local on, all = core:countOnline()
-      ui:btn("robots", 11, 3, 58, 5, "РОБОТЫ   (на связи " .. on .. " из " .. all .. ")", COL.btn)
+      local nAl = 0
+      for _, a in ipairs(core.cfg.order) do if core:alarmOf(a) then nAl = nAl + 1 end end
+      ui:btn("robots", 11, 3, 58, 5, "РОБОТЫ   (на связи " .. on .. " из " .. all .. ")" .. (nAl > 0 and ("   ТРЕВОГА: " .. nAl) or ""), nAl > 0 and COL.bad or COL.btn)
       local nUp = 0
       for _, a in ipairs(core.cfg.order) do if needsUpdate(a) then nUp = nUp + 1 end end
       ui:btn("update", 11, 9, 58, 3, "ОБНОВЛЕНИЕ" .. (nUp > 0 and ("   (роботов со старой версией: " .. nUp .. ")") or ""), nUp > 0 and COL.warn or COL.btn2)
@@ -262,7 +278,10 @@ function S.main()
       end
       ui:btn("exit", 11, y, 58, 3, "ВЫХОД", COL.bad)
       local py = y + 4
-      if not net then
+      if core.diskErr or core.diskLow then
+        ui:para(4, py, ui.w - 8, core.diskErr and "ДИСК ПК ПОЛОН — журналы не записываются! Удалите лишнее с диска ПК." or
+          ("Диск ПК почти полон (свободно " .. tostring(core.freeKBv or "?") .. " КБ) — журналы сокращены."), COL.bad, 2)
+      elseif not net then
         ui:para(4, py, ui.w - 8, "В ПК НЕТ СЕТЕВОЙ КАРТЫ! Вставьте беспроводную сетевую карту (Wireless Network Card) и перезапустите: farm", COL.bad)
       elseif not net.wireless then
         ui:para(4, py, ui.w - 8, "Сетевая карта не беспроводная. Нужна беспроводная (Wireless Network Card), иначе роботы не услышат ПК.", COL.warn)
@@ -356,12 +375,13 @@ function S.list()
       local y = 3 + (i - (s.page - 1) * PER - 1) * 4
       local txt = robotState(r.addr)
       local lab, lbg, lfg, why = statusLabel(r.addr)
-      local LW = 18
+      local LW = 20
       local rw = ui.w - 2 - LW
-      ui:fill(2, y, rw, 3, COL.btn)
-      ui:text(4, y, ui:cut((r.online and "● " or "○ ") .. r.rec.name .. "   [" .. modeT(r.rec) .. "]", rw - 4), COL.yel, COL.btn)
-      ui:text(4, y + 1, ui:cut(txt, rw - 4), COL.text, COL.btn)
-      if why then ui:text(4, y + 2, ui:cut("!! " .. why, rw - 4), COL.yel, COL.btn) end
+      local rbg = core:alarmOf(r.addr) and COL.bad or COL.btn    -- тревога: строка красная
+      ui:fill(2, y, rw, 3, rbg)
+      ui:text(4, y, ui:cut((r.online and "● " or "○ ") .. r.rec.name .. "   [" .. modeT(r.rec) .. "]", rw - 4), COL.yel, rbg)
+      ui:text(4, y + 1, ui:cut(txt, rw - 4), COL.text, rbg)
+      if why then ui:text(4, y + 2, ui:cut("!! " .. why, rw - 4), COL.yel, rbg) end
       ui:fill(2 + rw, y, LW, 3, lbg)
       ui:text(2 + rw + math.floor((LW - unicode.len(lab)) / 2), y + 1, lab, lfg, lbg)
       ui.hits[#ui.hits + 1] = { id = "r:" .. r.addr, x = 2, y = y, w = ui.w - 2, h = 3 }
@@ -437,7 +457,7 @@ local function drawPaged(s, lines, y0, y1)
 end
 
 function S.robot(addr)
-  local s = { live = true, auto = 2 }
+  local s = { live = true, auto = 2, addr = addr }
   function s.draw()
     local rec = core:rec(addr)
     if not rec then pop(); return end
@@ -452,10 +472,11 @@ function S.robot(addr)
       if st.tg then ui:text(4, 6, ui:cut("Последнее: " .. sname(st.tg) .. ", " .. phaseText(rec.kind, st.ph), ui.w - 6), COL.text, COL.bad) end
     else
       local lab, lbg, lfg, why = statusLabel(addr)
-      ui:fill(2, 3, 14, 1, lbg)
-      ui:text(2 + math.floor((14 - unicode.len(lab)) / 2), 3, lab, lfg, lbg)
-      ui:fill(16, 3, ui.w - 15, 1, bg)
-      ui:text(18, 3, ui:cut(why or txt, ui.w - 20), fg, bg)
+      local LW = math.max(14, unicode.len(lab) + 2)
+      ui:fill(2, 3, LW, 1, lbg)
+      ui:text(2 + math.floor((LW - unicode.len(lab)) / 2), 3, lab, lfg, lbg)
+      ui:fill(2 + LW, 3, ui.w - 1 - LW, 1, bg)
+      ui:text(4 + LW, 3, ui:cut(why or txt, ui.w - 6 - LW), fg, bg)
       local l2 = st.tg and ("Культура: " .. sname(st.tg) .. "   " .. phaseText(rec.kind, st.ph)) or "Культура не выбрана — нажмите «РЕЖИМ И ЗАПУСК»."
       if rec.kind == "auto" and st.tg and (tonumber(st.nst) or 0) > 0 then
         l2 = l2 .. "   шаг " .. tostring(st.step) .. "/" .. tostring(st.nst) .. ": " .. sname(st.sid)
@@ -475,7 +496,9 @@ function S.robot(addr)
     end
     local disc = rec.mode ~= "max3"
     local bw = math.floor((ui.w - 5) / 4)
-    local function b(id, col, row, label, color) ui:btn(id, 2 + (col - 1) * (bw + 1), 8 + (row - 1) * 4, bw, 3, label, color) end
+    local function b(id, col, row, label, color) ui:btn(id, 2 + (col - 1) * (bw + 1), 8 + (row - 1) * 3, bw, 2, label, color) end
+    local manual = st.s == "manual"
+    local nProb = #core:problems(addr)
     b("start", 1, 1, "РЕЖИМ И ЗАПУСК", COL.ok)
     b("stop", 2, 1, "СТОП", COL.warn)
     b("status", 3, 1, "СТАТУС", COL.btn)
@@ -487,10 +510,16 @@ function S.robot(addr)
     if disc then
       b("plan", 1, 3, "ПЛАН", COL.btn)
       b("mut", 2, 3, "НАМУТИЛОСЬ", COL.sel)
+      b("side", 3, 3, "ПОБОЧНЫЕ СЕМЕНА", COL.sel)
     end
-    b("rename", 3, 3, "ПЕРЕИМЕНОВАТЬ", COL.btn2)
-    b("del", 4, 3, "УДАЛИТЬ", COL.btn2)
-    ui:btn("back", 2, 20, ui.w - 2, 3, "НАЗАД", COL.sel)
+    if st.pz then b("resume", 4, 3, "ПРОДОЛЖИТЬ", COL.ok) else b("pause", 4, 3, "ПАУЗА", COL.warn) end
+    b("probs", 1, 4, "СОСТОЯНИЕ" .. (nProb > 0 and (" (" .. nProb .. ")") or ""), nProb > 0 and COL.bad or COL.btn)
+    b("test", 2, 4, "ТЕСТ ОШИБОК", COL.btn)
+    b("errs", 3, 4, "ЖУРНАЛ ОШИБОК", COL.btn)
+    if manual then b("unman", 4, 4, "ВКЛЮЧИТЬ", COL.ok) end
+    ui:btn("rename", 2, 20, bw, 3, "ПЕРЕИМЕНОВАТЬ", COL.btn2)
+    ui:btn("del", 3 + bw, 20, bw, 3, "УДАЛИТЬ", COL.btn2)
+    ui:btn("back", 4 + 2 * bw, 20, ui.w - 3 - 2 * bw, 3, "НАЗАД", COL.sel)
   end
   function s.touch(self, id)
     local rec = core:rec(addr)
@@ -506,6 +535,13 @@ function S.robot(addr)
     elseif id == "plan" then push(S.plan(addr))
     elseif id == "mut" then push(S.mut(addr))
     elseif id == "check" then push(S.fieldCheck(addr))
+    elseif id == "side" then push(S.side(addr))
+    elseif id == "pause" then sendCmd(addr, "pause", {}, "Пауза: робот встанет на ближайшем безопасном шаге.")
+    elseif id == "resume" then sendCmd(addr, "resume", {}, "Робот продолжает работу.")
+    elseif id == "probs" then push(S.problems(addr))
+    elseif id == "test" then push(S.selftest(addr))
+    elseif id == "errs" then push(S.errs(addr))
+    elseif id == "unman" then sendCmd(addr, "unmanual", {}, "Робот перезагружается и включает программу.")
     elseif id == "prep" then
       if rec.mode and st.tg then push(S.prep(addr, rec.mode, st.tg, true))
       else say("Сначала выберите режим и культуру: «РЕЖИМ И ЗАПУСК».", COL.warn, 5) end
@@ -1040,16 +1076,32 @@ function S.stop(addr)
       if not core:online(addr) then ui:text(4, 3, "Робот не на связи — команда не дойдёт.", COL.bad)
       elseif st.s ~= "run" and st.s ~= "stopping" and st.s ~= "restart" then ui:text(4, 3, "Робот сейчас не работает.", COL.dim)
       else ui:text(4, 3, "Как остановить робота?", COL.yel) end
-      ui:btn("soft", 4, 5, ui.w - 6, 3, "ПОСЛЕ ОБХОДА  (лучше так)", COL.ok)
-      ui:text(6, 9, ui:cut("Робот закончит текущий круг по полю, вернётся домой и встанет.", ui.w - 8), COL.text)
-      ui:btn("now", 4, 11, ui.w - 6, 3, "СРАЗУ", COL.warn)
-      ui:para(6, 15, ui.w - 8, "Робот прервётся на ближайшем безопасном шаге (перед следующим перелётом) и полетит домой. Ничего не теряется: в следующий раз он продолжит с того же места.", COL.text)
+      ui:btn("soft", 4, 4, ui.w - 6, 2, "ПОСЛЕ ОБХОДА  (лучше так)", COL.ok)
+      ui:text(6, 6, ui:cut("Робот закончит текущий круг по полю, вернётся домой и встанет.", ui.w - 8), COL.text)
+      ui:btn("now", 4, 8, ui.w - 6, 2, "СРАЗУ", COL.warn)
+      ui:para(6, 10, ui.w - 8, "Прервётся на ближайшем безопасном шаге и полетит домой. Ничего не теряется.", COL.text, 2)
+      ui:btn("hard", 4, 13, ui.w - 6, 2, "ЖЁСТКАЯ ОСТАНОВКА  (выход в консоль #)", COL.bad)
+      ui:para(6, 15, ui.w - 8, "Если робот завис и не слушается. Программа обрывается сразу, на роботе появится строка # для команд. Сам он больше не запустится.", COL.text, 2)
+      if core:isMain(viewer) then
+        ui:btn("factory", ui.w - 32, 18, 30, 2, "СБРОСИТЬ ДО ЗАВОДСКИХ", COL.btn2)
+      end
       ui:btn("back", 4, ui.h - 3, ui.w - 6, 3, "ОТМЕНА", COL.btn2)
     end,
     touch = function(self, id)
+      local rec = core:rec(addr)
       if id == "back" then pop()
       elseif id == "soft" then sendCmd(addr, "stop", {}, "Остановится после обхода."); pop()
-      elseif id == "now" then sendCmd(addr, "stopnow", {}, "Останавливается."); pop() end
+      elseif id == "now" then sendCmd(addr, "stopnow", {}, "Останавливается."); pop()
+      elseif id == "hard" and rec then
+        replace(S.confirm("ЖЁСТКАЯ ОСТАНОВКА: " .. rec.name,
+          "Робот сразу бросит работу (если можно — долетит домой) и выйдет в консоль #.\n\nНа экране ПК будет «ОСТАНОВЛЕН ВРУЧНУЮ». Сам он не запустится, ПК его не будит.\n\nСнова включить: кнопка «ВКЛЮЧИТЬ» на ПК или набрать на роботе: farm",
+          "ОСТАНОВИТЬ", COL.bad, function() sendCmd(addr, "hardstop", {}, "Робот остановлен вручную.") end))
+      elseif id == "factory" and rec then
+        if not core:isMain(viewer) then say("Сброс может делать только главный владелец.", COL.bad, 5); return end
+        replace(S.confirm("СБРОСИТЬ ДО ЗАВОДСКИХ: " .. rec.name,
+          "С робота будет стёрто ВСЁ в /home: ic2farm, старые программы, журналы, настройки, имя, привязка к ПК.\n\nOpenOS останется — робот перезагрузится чистым, и на него можно заново поставить ic2farm.\n\nПК уберёт робота из списка и удалит его журналы.",
+          "СБРОСИТЬ", COL.bad, function() push(S.factory2(addr)) end))
+      end
     end,
   }
 end
@@ -1107,6 +1159,9 @@ function S.status(addr)
     local inv = "Палки " .. tostring(c.stick or "?") .. "    Weed-EX " .. tostring(c.weedex or "?") .. "    Удобрение " .. tostring(c.fert or "?")
     if rec.kind ~= "max" then inv = inv .. "    Гидр. " .. tostring(c.hydr or "?") end
     row("В роботе", inv, (tonumber(c.stick) or 99) < 8 and COL.bad or COL.text)
+    row("Прогноз", core:forecast(addr), COL.yel)
+    if st.tv then row("Тест ошибок", st.tv, st.tk == "ok" and COL.grn or COL.bad) end
+    if (tonumber(st.sd) or 0) > 0 then row("Побочные", tostring(st.sd) .. " вид(ов) — кнопка ПОБОЧНЫЕ СЕМЕНА", COL.grn) end
     if (tonumber(st.q) or 0) > 0 then row("Журнал", "ещё не передано строк: " .. tostring(st.q), COL.dim) end
     if st.err then row("Сбой", st.err, COL.bad) end
     if st.last then row("Последнее", st.last, COL.dim) end
@@ -1132,6 +1187,186 @@ function S.status(addr)
       if core:online(addr) then core:cmd(addr, "status", {}, function() dirty = true end) end
       dirty = true
     end
+  end
+  return s
+end
+
+-- СБРОС ДО ЗАВОДСКИХ: второе подтверждение. «ДА» — маленькая, справа сверху (не там, где была первая кнопка),
+-- «НЕТ» — большая внизу, на месте первой кнопки: случайное двойное касание попадёт в «НЕТ».
+function S.factory2(addr)
+  return {
+    mainOnly = true,
+    draw = function()
+      local rec = core:rec(addr)
+      if not rec then pop(); return end
+      header("СБРОС: " .. rec.name)
+      ui:fill(2, 9, ui.w - 2, 5, COL.bad)
+      ui:center(10, "ВЫ ТОЧНО УВЕРЕНЫ?", COL.yel, COL.bad)
+      ui:center(12, "Робот «" .. rec.name .. "» будет полностью очищен", COL.text, COL.bad)
+      ui:btn("yes", ui.w - 21, 3, 18, 3, "ДА", COL.bad)
+      ui:btn("no", 6, 16, ui.w - 12, 5, "НЕТ", COL.ok)
+    end,
+    touch = function(self, id)
+      if id == "no" then pop()
+      elseif id == "yes" then
+        pop()
+        if not core:isMain(viewer) then say("Сброс может делать только главный владелец.", COL.bad, 5); return end
+        if not core:online(addr) then say("Робот не на связи — сброс не отправлен.", COL.bad, 6); return end
+        say("Сбрасываю робота...", COL.btn, 15)
+        core:factoryReset(addr, viewer, function(ok, msg)
+          if ok then
+            while #stack > 1 and top().addr == addr do pop() end
+            say("Робот очищен и перезагружается. Он убран из списка.", COL.ok, 8)
+          else say("НЕ ВЫШЛО: " .. tostring(msg), COL.bad, 8) end
+          dirty = true
+        end)
+      end
+    end,
+  }
+end
+
+-- ТЕКУЩЕЕ СОСТОЯНИЕ: что сейчас не так и что делать (проблема пропадает сама, когда исправлена)
+function S.problems(addr)
+  local s = { live = true, auto = 2, page = 1, addr = addr }
+  function s.draw()
+    local rec = core:rec(addr)
+    if not rec then pop(); return end
+    header("СОСТОЯНИЕ: " .. rec.name)
+    local lines = {}
+    local P = core:problems(addr)
+    if #P == 0 then
+      lines[#lines + 1] = { "Проблем нет — всё в порядке.", COL.grn }
+    else
+      for i, p in ipairs(P) do
+        lines[#lines + 1] = { i .. ". " .. p.txt, p.red and COL.bad or COL.yel }
+        lines[#lines + 1] = { "   Что делать: " .. p.fix, COL.grn }
+        lines[#lines + 1] = { "" }
+      end
+    end
+    local st = core:rtOf(addr).st or {}
+    lines[#lines + 1] = { "" }
+    lines[#lines + 1] = { "Прогноз до цели: " .. core:forecast(addr), COL.text }
+    if st.tv then lines[#lines + 1] = { "Последний ТЕСТ ОШИБОК: " .. tostring(st.tv), st.tk == "ok" and COL.grn or COL.yel } end
+    local pages = drawPaged(s, lines, 3, ui.h - 5)
+    local bar = { { "back", "НАЗАД", COL.sel } }
+    if pages > 1 then bar[#bar + 1] = { "prev", "◄", COL.btn }; bar[#bar + 1] = { "next", "► " .. s.page .. "/" .. pages, COL.btn } end
+    ui:bar(bar)
+  end
+  function s.touch(self, id)
+    if id == "back" then pop()
+    elseif id == "prev" then s.page = s.page - 1; dirty = true
+    elseif id == "next" then s.page = s.page + 1; dirty = true end
+  end
+  return s
+end
+
+local VERD = { prog = "ПРОГРАММА", lag = "СЕРВЕР/ЛАГ", hw = "ЖЕЛЕЗО", field = "ПОЛЕ", net = "СВЯЗЬ", other = "ДРУГОЕ" }
+local VCOL = { prog = COL.bad, lag = COL.yel, hw = COL.bad, field = COL.yel, net = COL.yel, other = COL.text }
+
+-- ЖУРНАЛ ОШИБОК (копия с робота; хранится и на роботе, и на ПК; последние 100)
+function S.errs(addr)
+  local s = { live = true, page = 1, addr = addr }
+  function s.open() if core:online(addr) then core:cmd(addr, "errs", {}) end end
+  function s.draw()
+    local rec = core:rec(addr)
+    if not rec then pop(); return end
+    local J = core:errsOf(addr)
+    header("ЖУРНАЛ ОШИБОК: " .. rec.name .. "   записей: " .. #J.l)
+    local lines = {}
+    if #J.l == 0 then lines[1] = { "Ошибок нет.", COL.grn } end
+    for i = #J.l, 1, -1 do
+      local e = J.l[i]
+      lines[#lines + 1] = { N.fmtTime(e.t or 0, core.cfg.tz) .. "  [" .. (VERD[e.v] or "?") .. "]" .. ((e.n or 1) > 1 and ("  ×" .. e.n) or "") ..
+        (e.rc and "  (повторил — прошло)" or ""), VCOL[e.v] or COL.text }
+      lines[#lines + 1] = { "  " .. tostring(e.m or "") .. (e.at and ("  @ " .. e.at) or ""), COL.text }
+      if e.fix then lines[#lines + 1] = { "  Что делать: " .. e.fix, COL.grn } end
+    end
+    local pages = drawPaged(s, lines, 3, ui.h - 5)
+    local bar = { { "back", "НАЗАД", COL.sel }, { "refresh", "ОБНОВИТЬ", COL.btn } }
+    if pages > 1 then bar[#bar + 1] = { "prev", "◄", COL.btn }; bar[#bar + 1] = { "next", "► " .. s.page .. "/" .. pages, COL.btn } end
+    ui:bar(bar)
+  end
+  function s.touch(self, id)
+    if id == "back" then pop()
+    elseif id == "refresh" then s.open(); dirty = true
+    elseif id == "prev" then s.page = s.page - 1; dirty = true
+    elseif id == "next" then s.page = s.page + 1; dirty = true end
+  end
+  return s
+end
+
+-- ТЕСТ ОШИБОК (~2 минуты): робот встаёт на паузу, всё проверяет и продолжает; в конце ОДНА строка-вывод
+function S.selftest(addr)
+  local s = { live = true, auto = 1, page = 1, addr = addr }
+  function s.open() if core:online(addr) then core:cmd(addr, "tres", {}) end end
+  function s.draw()
+    local rec = core:rec(addr)
+    if not rec then pop(); return end
+    local rt = core:rtOf(addr)
+    local st = rt.st or {}
+    header("ТЕСТ ОШИБОК: " .. rec.name)
+    local lines = {}
+    if st.s == "test" then
+      ui:fill(2, 3, ui.w - 2, 3, COL.sel)
+      ui:center(4, "ИДЁТ ТЕСТ: " .. tostring(st.tp or 0) .. "%   " .. tostring(st.tx or ""), COL.yel, COL.sel)
+      lines[1] = { "Робот на паузе, пока идёт тест (около 2 минут). Потом продолжит работу сам.", COL.text }
+    elseif rt.tst and rt.tst.verdict then
+      local ok = rt.tst.v == "ok"
+      ui:fill(2, 3, ui.w - 2, 3, ok and COL.ok or COL.bad)
+      ui:text(4, 4, ui:cut("ИТОГ: " .. rt.tst.verdict, ui.w - 6), ok and COL.text or COL.yel, ok and COL.ok or COL.bad)
+      lines[1] = { "Проверено " .. N.fmtTime(rt.tst.t or 0, core.cfg.tz) .. ":", COL.dim }
+      for _, l in ipairs(rt.tst.lines or {}) do lines[#lines + 1] = { l, COL.text } end
+    else
+      lines[1] = { "Тест проверит: геоанализатор (40 раз), контроллер инвентаря, сундуки, полёт домой и обратно, диск, память, энергию и зарядник, связь с ПК, журнал ошибок за сутки.", COL.text }
+      lines[2] = { "В конце — одна строка: виновата программа, сервер (лаги), железо или поле.", COL.yel }
+    end
+    local pages = drawPaged(s, lines, 7, ui.h - 5)
+    local bar = { { "back", "НАЗАД", COL.sel } }
+    if st.s ~= "test" then bar[#bar + 1] = { "start", "НАЧАТЬ ТЕСТ (~2 мин)", COL.ok } end
+    if pages > 1 then bar[#bar + 1] = { "prev", "◄", COL.btn }; bar[#bar + 1] = { "next", "► " .. s.page .. "/" .. pages, COL.btn } end
+    ui:bar(bar)
+  end
+  function s.touch(self, id)
+    if id == "back" then pop()
+    elseif id == "start" then
+      core:beep(1200, 0.2)
+      sendCmd(addr, "selftest", {}, "Тест начнётся на ближайшем безопасном шаге (около 2 минут).")
+    elseif id == "prev" then s.page = s.page - 1; dirty = true
+    elseif id == "next" then s.page = s.page + 1; dirty = true end
+  end
+  return s
+end
+
+-- ПОБОЧНЫЕ СЕМЕНА: что случайно выросло «не то» (лежит в сундуке 5). Список очищается только при новом задании.
+function S.side(addr)
+  local s = { live = true, page = 1, addr = addr }
+  function s.open() if core:online(addr) then core:cmd(addr, "side", {}) end end
+  function s.draw()
+    local rec = core:rec(addr)
+    if not rec then pop(); return end
+    local S5 = core:sideOf(addr)
+    local n = 0
+    for _, e in ipairs(S5.l) do n = n + (e.n or 0) end
+    header("ПОБОЧНЫЕ СЕМЕНА: " .. rec.name .. "   мешков: " .. n)
+    local lines = {}
+    lines[1] = { "Лежат в сундуке 5 «Побочные семена» (нет сундука 5 — в сундуке 4 «Запас»). Список очистится, только если остановить робота и дать другое задание.", COL.dim }
+    lines[2] = { "" }
+    if #S5.l == 0 then lines[3] = { "Пока ничего побочного не выросло.", COL.text } end
+    for i = #S5.l, 1, -1 do
+      local e = S5.l[i]
+      lines[#lines + 1] = { ui:pad(e.ru or sname(e.id), 22) .. " " .. (e.gr and gtxt(e) or "") .. "   в сундуке: " .. tostring(e.n or 0) ..
+        ((e.tr or 0) > 0 and ("   в мусор (лишние): " .. e.tr) or "") .. "   " .. N.fmtTime(e.last or e.t or 0, core.cfg.tz), COL.grn }
+    end
+    local pages = drawPaged(s, lines, 3, ui.h - 5)
+    local bar = { { "back", "НАЗАД", COL.sel }, { "refresh", "ОБНОВИТЬ", COL.btn } }
+    if pages > 1 then bar[#bar + 1] = { "prev", "◄", COL.btn }; bar[#bar + 1] = { "next", "► " .. s.page .. "/" .. pages, COL.btn } end
+    ui:bar(bar)
+  end
+  function s.touch(self, id)
+    if id == "back" then pop()
+    elseif id == "refresh" then s.open(); dirty = true
+    elseif id == "prev" then s.page = s.page - 1; dirty = true
+    elseif id == "next" then s.page = s.page + 1; dirty = true end
   end
   return s
 end
@@ -1245,53 +1480,19 @@ end
 
 -- журнал робота: весь файл, прокрутка
 function S.log(addr)
-  local s = { live = true, file = 0, offs = {}, size = 0, gen = nil, top = 1, follow = true }
-  local ROWS = ui.h - 6        -- строки 2 .. h-5 (h-4 — строка-подсказка, ниже — кнопки)
+  -- 1.1.0: на ПК хранится не больше ~240 строк на робота — читаем файл целиком; если диск ПК не пишет — строки из памяти
+  local s = { live = true, lines = {}, gen = nil, mgen = nil, top = 1, follow = true, scrollAt = 0, mem = false, addr = addr }
+  local ROWS = ui.h - 6
   local W = ui.w - 2
-  local function path() return core:logPath(addr, s.file) end
-  local function index(full)
-    local p = path()
-    if full then s.offs, s.size = {}, 0 end
-    if not fs.exists(p) then s.offs, s.size = {}, 0; return end
-    local fsize = fs.size(p) or 0
-    if fsize < s.size then s.offs, s.size = {}, 0 end
-    if fsize == s.size then return end
-    local f = io.open(p, "r")
-    if not f then return end
-    local pos = s.size
-    if pos == 0 then s.offs = { 0 } end
-    f:seek("set", pos)
-    while true do
-      local chunk = f:read(4096)
-      if not chunk or chunk == "" then break end
-      local i = 0
-      while true do
-        i = chunk:find("\n", i + 1, true)
-        if not i then break end
-        s.offs[#s.offs + 1] = pos + i
-      end
-      pos = pos + #chunk
-    end
-    f:close()
-    s.size = pos
+  local function load()
+    local t = {}
+    local f = io.open(core:logPath(addr, 0), "r")
+    if f then for l in f:lines() do t[#t + 1] = l end; f:close() end
+    local m = core:rtOf(addr).mem or {}
+    s.mem = (core.diskErr ~= nil and #m > 0) or (#t == 0 and #m > 0)
+    s.lines = s.mem and m or t
   end
-  local function nLines()
-    local n = #s.offs
-    if n > 0 and s.offs[n] >= s.size then n = n - 1 end   -- последняя «строка» после \n пуста
-    return n
-  end
-  local function readLines(from, to)
-    local out = {}
-    local f = io.open(path(), "r")
-    if not f then return out end
-    for i = from, to do
-      f:seek("set", s.offs[i])
-      local l = f:read("*l")
-      out[#out + 1] = l or ""
-    end
-    f:close()
-    return out
-  end
+  local function nLines() return #s.lines end
   local function wrapLine(l)
     local t = {}
     if l == "" then return { "" } end
@@ -1303,52 +1504,44 @@ function S.log(addr)
     return t
   end
   local function lineColor(l)
-    if l:find("!!", 1, true) or l:find("Сбой", 1, true) or l:find("ОШИБКА", 1, true) or l:find("НЕТ СВЯЗИ", 1, true) then return COL.bad end
+    if l:find("!!", 1, true) or l:find("Сбой", 1, true) or l:find("ОШИБКА", 1, true) or l:find("НЕТ СВЯЗИ", 1, true) or l:find("ТРЕВОГА", 1, true) then return COL.bad end
     if l:find("[ПК]", 1, true) or l:find("Команда с ПК", 1, true) then return COL.yel end
     if l:find("***", 1, true) or l:find("ГОТОВ", 1, true) or l:find("ФАЗА", 1, true) then return COL.grn end
     return COL.text
   end
   local function refresh()
-    local g = core.logGen[addr]
-    if g ~= s.gen then
-      local full = (s.gen == nil) or (math.floor((g or 0) / 1000) ~= math.floor((s.gen or 0) / 1000))
-      s.gen = g
-      if s.file == 0 or full then index(full) end
-      return true
-    end
+    local r = core:rtOf(addr)
+    local g, mg = core.logGen[addr], r.memGen
+    if g ~= s.gen or mg ~= s.mgen then s.gen, s.mgen = g, mg; load(); return true end
     return false
   end
-  function s.open() index(true); s.gen = core.logGen[addr] end
-  function s.tick() if refresh() and s.file == 0 and s.follow then dirty = true end end
+  function s.open() core:beep(1000, 0.15); load(); s.gen, s.mgen = core.logGen[addr], core:rtOf(addr).memGen end
+  function s.tick()
+    -- прокрутил и 30 с ничего не трогал — снова «слежу за концом»
+    if not s.follow and now() - s.scrollAt > 30 then s.follow = true; dirty = true end
+    if refresh() and s.follow then dirty = true end
+  end
   function s.draw()
     local rec = core:rec(addr)
     if not rec then pop(); return end
     local n = nLines()
-    local files = core:logFiles(addr)
-    local fname = s.file == 0 and "текущий" or ("архив " .. s.file)
-    header("ЛОГ: " .. rec.name .. "   файл: " .. fname .. "   строк: " .. n)
+    header("ЛОГ: " .. rec.name .. "   строк: " .. n .. (s.mem and "   (из памяти ПК)" or ""))
     if n == 0 then
       ui:para(3, 3, ui.w - 6, "Журнал пока пуст. Робот передаёт сюда всё, что делает, пока он на связи с ПК.", COL.dim)
     else
-      -- какие строки показать
-      local first, rows = s.top, {}
       if s.follow then
-        -- с конца: сколько последних строк влезет (с переносами)
-        local from = math.max(1, n - ROWS + 1)
-        local tail = readLines(from, n)
-        local cnt = 0
-        first = n
-        for i = #tail, 1, -1 do
-          cnt = cnt + #wrapLine(tail[i])
+        local cnt, first = 0, n
+        for i = n, math.max(1, n - ROWS + 1), -1 do
+          cnt = cnt + #wrapLine(s.lines[i])
           if cnt > ROWS then break end
-          first = from + i - 1
+          first = i
         end
         s.top = first
       end
       s.top = math.max(1, math.min(s.top, n))
-      local lines = readLines(s.top, math.min(n, s.top + ROWS - 1))
       local y = 2
-      for _, l in ipairs(lines) do
+      for i = s.top, math.min(n, s.top + ROWS - 1) do
+        local l = s.lines[i]
         local c = lineColor(l)
         for _, w in ipairs(wrapLine(l)) do
           if y > ROWS + 1 then break end
@@ -1356,16 +1549,22 @@ function S.log(addr)
         end
         if y > ROWS + 1 then break end
       end
-      ui:text(ui.w - 22, ui.h - 4, ui:pad(s.follow and "  слежу за концом" or ("  строка " .. s.top .. "/" .. n), 22), COL.dim)
+    end
+    if s.mem then ui:text(2, ui.h - 4, ui:cut("ДИСК ПК ПОЛОН — показаны последние строки из памяти", ui.w - 26), COL.bad) end
+    if s.follow then ui:text(ui.w - 22, ui.h - 4, ui:pad("  слежу за концом", 22), COL.dim)
+    else
+      ui:fill(ui.w - 38, ui.h - 4, 38, 1, COL.warn)
+      ui:text(ui.w - 37, ui.h - 4, ui:cut("ПРОКРУЧЕНО — нажми КОНЕЦ  " .. s.top .. "/" .. n, 37), COL.black, COL.warn)
     end
     ui:bar({ { "pgup", "▲▲", COL.btn }, { "up", "▲", COL.btn }, { "down", "▼", COL.btn }, { "pgdn", "▼▼", COL.btn },
-      { "end", "КОНЕЦ", COL.ok }, { "file", #files > 1 and "ФАЙЛ" or "—", COL.btn2 }, { "back", "НАЗАД", COL.sel } })
+      { "end", "КОНЕЦ", COL.ok }, { "back", "НАЗАД", COL.sel } })
   end
   local function scroll(d)
     local n = nLines()
-    if s.follow then s.follow = false end
+    s.follow = false
+    s.scrollAt = now()
     s.top = math.max(1, math.min(n, s.top + d))
-    if s.top >= n - ROWS + 1 and d > 0 and s.file == 0 then s.follow = true end
+    if d > 0 and s.top >= n - ROWS + 1 then s.follow = true end
     dirty = true
   end
   function s.touch(self, id)
@@ -1374,24 +1573,12 @@ function S.log(addr)
     elseif id == "down" then scroll(1)
     elseif id == "pgup" then scroll(-(ROWS - 2))
     elseif id == "pgdn" then scroll(ROWS - 2)
-    elseif id == "end" then s.follow = true; dirty = true
-    elseif id == "file" then
-      local files = core:logFiles(addr)
-      if #files > 1 then
-        local nxt = files[1]
-        for i, f in ipairs(files) do if f == s.file then nxt = files[i % #files + 1] end end
-        s.file = nxt
-        index(true)
-        s.follow = (s.file == 0)
-        s.top = 1
-        dirty = true
-      end
-    end
+    elseif id == "end" then s.follow = true; dirty = true end
   end
   function s.key(self, ch, code)
     if code == 200 then scroll(-1) elseif code == 208 then scroll(1)
     elseif code == 201 then scroll(-(ROWS - 2)) elseif code == 209 then scroll(ROWS - 2)
-    elseif code == 199 then s.follow = false; s.top = 1; dirty = true
+    elseif code == 199 then s.follow = false; s.scrollAt = now(); s.top = 1; dirty = true
     elseif code == 207 then s.follow = true; dirty = true end
   end
   return s

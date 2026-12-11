@@ -2,21 +2,21 @@
 -- OpenComputers 1.7.10, Lua 5.2. Только расчёты и рисование через переданный объект g (g:text, g:fill, g:len).
 -- Координаты робота: x — вперёд от зарядки (к полю), z — вправо. Высоты: 0 — пашня, 1 — палки/зарядка/сундуки, 2 — робот.
 local F = {}
-F.VERSION = "1.0.0"
+F.VERSION = "1.1.0"
 
 F.MODES = {
   disc3 = { id = "disc3", N = 3, engine = "auto", title = "3x3 вывод семян", btn = "3x3  ВЫВОД СЕМЯН",
     about = "Открыть новый вид на маленьком поле 3x3 (цепочка скрещиваний) и поднять гены до 23/31/0-1.",
-    water = { { 2, -1 } }, chests = 4 },
+    water = { { 2, -1 } }, chests = 5 },
   max3 = { id = "max3", N = 3, engine = "max", title = "3x3 улучшение до 31/31/1", btn = "3x3  УЛУЧШЕНИЕ 31/31/1",
     about = "Семена уже есть (любые гены) — довести до 31/31/1 (рост/урожай/устойчивость).",
     water = { { 2, -1 } }, chests = 3 },
   disc9 = { id = "disc9", N = 9, engine = "auto", title = "9x9 вывод семян", btn = "9x9  ВЫВОД СЕМЯН",
     about = "Большое поле: быстрее открывает вид (цепочка от простых семян) и качает гены до 23/31/0-1.",
-    water = { { 5, 4 } }, chests = 4 },
+    water = { { 5, 4 } }, chests = 5 },
 }
 F.ORDER = { "disc3", "max3", "disc9" }
-F.CHEST_NAMES = { "Всё для робота", "Готовые семена", "Мусор", "Запас" }
+F.CHEST_NAMES = { "Всё для робота", "Готовые семена", "Мусор", "Запас", "Побочные семена" }
 
 -- обрезать строку UTF-8 до n букв
 local function cutU(s, n)
@@ -153,7 +153,8 @@ function F.instructions(mode, info)
   T("2 «Готовые семена» — пустой: сюда робот кладёт готовые мешки.", "ok")
   T("3 «Мусор» — пустой: сорняки и лишнее. Освобождайте иногда.", "ok")
   if m.chests >= 4 then T("4 «Запас» — пустой: робот хранит семена для следующих шагов.", "ok")
-  else T("4 «Запас» — в этом режиме не нужен (можно поставить — не мешает).", "dim") end
+  else T("4 «Запас» — по желанию: робот кладёт туда копию лучшего семени (страховка). Нет сундука — не страшно.", "dim") end
+  if m.chests >= 5 then T("5 «Побочные семена» — пустой: если случайно вырос другой вид, робот его не выбрасывает, а кладёт сюда (список — кнопка ПОБОЧНЫЕ СЕМЕНА). Нет сундука 5 — кладёт в 4.", "ok") end
   H("7. РОБОТ ДЕЛАЕТ САМ")
   T("Ставит палки, делает кресты, убирает сорняки (лопатка не нужна), собирает урожай, кладёт семена в сундук 2.")
   T("Перед работой робот ПРОВЕРИТ поле. Если что-то не так — на ПК будет «ЖДЁТ ПОЛЕ» и точный список.")
@@ -177,7 +178,7 @@ function F.drawScheme(g, mode, x0, y0, W, H, info)
   local N = m.N
   local wk = {}
   for _, w in ipairs(m.water) do wk[w[1] .. "," .. w[2]] = true end
-  local zmin, zmax = 0, math.max(N - 1, m.chests)
+  local zmin, zmax = 0, math.max(N - 1, m.chests, 4)
   for _, w in ipairs(m.water) do zmin = math.min(zmin, w[2]); zmax = math.max(zmax, w[2]) end
   local big = (W >= 120 and H >= 40)
   local ore = F.oreOf(info.D, info.PL, info.target, info.plan)
@@ -220,7 +221,7 @@ function F.drawScheme(g, mode, x0, y0, W, H, info)
   end
   -- ряд 0: зарядка и сундуки
   box(0, 0, C.charger, cw >= 6 and "Р ▲" or "Р", 0x000000)
-  for i = 1, 4 do
+  for i = 1, 5 do
     if i <= m.chests or i == 4 then
       local used = i <= m.chests
       box(0, i, used and C.chest or C.grid, tostring(i), used and C.chestT or C.dim)
@@ -238,9 +239,9 @@ function F.drawScheme(g, mode, x0, y0, W, H, info)
   L("ПОЛЕ " .. N .. "x" .. N .. ": " .. m.title, C.yel)
   if big then ly = ly + 1 end
   L("Р  зарядка, робот НАД ней ▲", C.charger)
-  for i = 1, 4 do
+  for i = 1, 5 do
     if i <= m.chests then L(i .. "  " .. F.CHEST_NAMES[i], 0xE0B080)
-    elseif i == 4 then L("4  " .. F.CHEST_NAMES[4] .. " (не нужен)", C.dim) end
+    elseif i == 4 then L("4  " .. F.CHEST_NAMES[4] .. " (по желанию)", C.dim) end
   end
   L("·  пашня (вспахать мотыгой)", C.farmT)
   L("В  вода на уровне пашни", 0x80B0FF)
