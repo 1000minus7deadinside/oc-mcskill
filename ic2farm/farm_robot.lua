@@ -1,4 +1,4 @@
--- farm_robot.lua : ic2farm — РОБОТ (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.2.0
+-- farm_robot.lua : ic2farm — РОБОТ (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.3.0
 -- Запускается загрузчиком /home/farm/boot.lua при включении робота (автозапуск). Управление — только с ПК:
 -- режим (3x3 вывод семян / 3x3 улучшение 31/31/1 / 9x9 вывод семян), культура, старт/стоп, проверка поля,
 -- обновление по сети (файлы приходят с ПК, проверяются, старые остаются в /home/farm/old для отката).
@@ -232,9 +232,13 @@ local function now() return computer.uptime() end
 local function pcOnline() return pc.addr ~= nil and now() - pc.seen < N.ONLINE end
 
 ---------------------------------------------------------------- буфер журнала (не доставленные на ПК строки)
-local OB = { ep = nil, nx = 1, h = 1, l = {}, bytes = 0, dr = 0, dirty = false, savedAt = 0 }
+-- 1.3.0: каждая строка помнит свою «эпоху» (ep) и номер (s). После перезагрузки недоставленные строки уходят на ПК
+-- со СТАРЫМИ ep/s — ПК сам отбрасывает те, что уже получил (нет повторов), новые строки — в новой эпохе с 1.
+-- Пропуск (буфер переполнился, пока не было связи) записан в первой оставшейся строке (g = сколько пропало перед ней):
+-- ПК пишет об этом ровно один раз, даже если пакет пришёл дважды.
+local OB = { ep = nil, nx = 1, h = 1, l = {}, bytes = 0, dirty = false, savedAt = 0 }
 local OB_LIMIT = 48000
-local OB_MAXN = 200      -- обычный журнал: не больше 200 недоставленных строк (старые удаляются)
+local OB_MAXN = 300      -- обычный журнал: не больше 300 недоставленных строк (старые удаляются)
 local function newEpoch()
   local t = N.realNow(DIR) or 0
   return string.format("%d-%04d-%s", math.floor(t), math.random(0, 9999), tostring(computer.address and computer.address() or "r"):sub(1, 4))
@@ -246,15 +250,24 @@ function OB.load()
   local t = readTable(OUT_PATH)
   OB.ep = newEpoch()
   OB.nx = 1
+  OB.l, OB.h, OB.bytes = {}, 1, 0
   if t and type(t.l) == "table" then
-    OB.dr = tonumber(t.dr) or 0
+    local oldEp = type(t.ep) == "string" and t.ep or nil
+    local lastEp, lastS
     for _, e in ipairs(t.l) do
       if type(e) == "table" and type(e.m) == "string" then
-        OB.l[#OB.l + 1] = { s = OB.nx, t = tonumber(e.t), m = e.m }
-        OB.nx = OB.nx + 1
+        local ep = type(e.ep) == "string" and e.ep or oldEp
+        local s = tonumber(e.s)
+        -- старая эпоха/номер сохраняются, только если номера идут по порядку (иначе — новая эпоха)
+        if not (ep and s and (lastEp ~= ep or not lastS or s > lastS)) then ep, s = OB.ep, OB.nx; OB.nx = OB.nx + 1 end
+        if ep == OB.ep and s >= OB.nx then OB.nx = s + 1 end
+        OB.l[#OB.l + 1] = { ep = ep, s = s, t = tonumber(e.t), m = e.m, g = tonumber(e.g) }
+        lastEp, lastS = ep, s
         OB.bytes = OB.bytes + #e.m + 24
       end
     end
+    local dr = tonumber(t.dr) or 0      -- файл 1.2.0: число пропущенных строк отдельно
+    if dr > 0 and OB.l[1] then OB.l[1].g = (OB.l[1].g or 0) + dr end
   end
   OB.dirty = true
 end
@@ -267,7 +280,7 @@ function OB.compact()
   end
 end
 function OB.add(m)
-  local e = { s = OB.nx, t = N.realNow(DIR), m = N.cutU(m, 300) }
+  local e = { ep = OB.ep, s = OB.nx, t = N.realNow(DIR), m = N.cutU(m, 300) }
   OB.nx = OB.nx + 1
   OB.l[#OB.l + 1] = e
   OB.bytes = OB.bytes + #e.m + 24
@@ -276,13 +289,15 @@ function OB.add(m)
     OB.l[OB.h] = false
     OB.h = OB.h + 1
     OB.bytes = OB.bytes - #x.m - 24
-    OB.dr = OB.dr + 1
+    local nh = OB.l[OB.h]
+    nh.g = (nh.g or 0) + (x.g or 0) + 1
   end
   OB.compact()
   OB.dirty = true
 end
-function OB.ackTo(s)
-  while OB.h <= #OB.l and OB.l[OB.h].s <= s do
+function OB.head() return OB.l[OB.h] or nil end
+function OB.ackTo(ep, s)
+  while OB.h <= #OB.l and OB.l[OB.h].ep == ep and OB.l[OB.h].s <= s do
     OB.bytes = OB.bytes - #OB.l[OB.h].m - 24
     OB.l[OB.h] = false
     OB.h = OB.h + 1
@@ -293,7 +308,7 @@ end
 function OB.save()
   local l = {}
   for i = OB.h, #OB.l do l[#l + 1] = OB.l[i] end
-  if writeTable(OUT_PATH, { ep = OB.ep, nx = OB.nx, dr = OB.dr, l = l }) then OB.dirty = false end   -- нет места — DISK.full
+  if writeTable(OUT_PATH, { ep = OB.ep, nx = OB.nx, v = 2, l = l }) then OB.dirty = false end   -- нет места — DISK.full
   OB.savedAt = now()
 end
 
@@ -310,17 +325,18 @@ local function flushLog()
   local t = now()
   if inflight and t - inflight.at < 5 then return end
   local batch, size = {}, 0
+  local hd = OB.head()
+  if not hd then inflight = nil; return end
   for i = OB.h, #OB.l do
     local e = OB.l[i]
+    if e.ep ~= hd.ep then break end            -- в одном пакете — строки одной эпохи
     size = size + #e.m + 40
     if #batch > 0 and size > 4500 then break end
-    batch[#batch + 1] = e
+    batch[#batch + 1] = { s = e.s, t = e.t, m = e.m, g = e.g }
     if #batch >= 60 then break end
   end
-  if #batch == 0 then inflight = nil; return end
-  local dr = OB.dr > 0 and OB.dr or nil
-  send("log", { ep = OB.ep, dr = dr, l = batch })
-  inflight = { upto = batch[#batch].s, at = t, dr = dr or 0 }
+  send("log", { ep = hd.ep, l = batch })
+  inflight = { ep = hd.ep, upto = batch[#batch].s, at = t }
 end
 
 
@@ -738,7 +754,7 @@ local function pump()
     if markGoodLater then markGoodLater(t) end
     if stDirty and t - lastStSent >= 1 then sendStatus() end
     flushLog()
-    if OB.dirty and t - OB.savedAt > 30 then OB.save() end
+    if OB.dirty and t - OB.savedAt > 10 then OB.save() end
     diskCheck()
     if t - trimAt > 120 then
       trimAt = t
@@ -1208,14 +1224,10 @@ local function onModem(...)
       if from ~= pc.addr then return end
       pc.seen = now()
       local s = tonumber(body.s)
-      if body.ep == OB.ep and s then
-        OB.ackTo(s)
-        if inflight and s >= inflight.upto then
-          OB.dr = math.max(0, OB.dr - (inflight.dr or 0))
-          inflight = nil
-        elseif inflight then
-          inflight = nil
-        end
+      local hd = OB.head()
+      if s and hd and body.ep == hd.ep then
+        OB.ackTo(body.ep, s)
+        if inflight and inflight.ep == body.ep then inflight = nil end
         flushLog()
       end
     elseif typ == "pong" then
@@ -1925,6 +1937,8 @@ local function main()
     return
   end
   OB.load()
+  -- только для симулятора (тесты журнала): в игре FARM_TESTHOOK не задан
+  if type(G.FARM_TESTHOOK) == "function" then pcall(G.FARM_TESTHOOK, { log = logLine, ob = OB }) end
   if UPD then
     local r = UPD.takeResult(DIR)
     if r and r:find("^rollback") then

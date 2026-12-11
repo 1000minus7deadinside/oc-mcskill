@@ -229,14 +229,14 @@ local function stickOnAir(c)
   local t, why = L.till()
   if t == nil then
     st.needHoe = true
-    problem("hoe", "Клетка " .. c.key .. ": пашня испорчена (дёрн/земля), а мотыги нет — положите мотыгу в сундук 1 «Всё для робота»",
+    problem("hoe" .. c.key, "Клетка " .. c.key .. ": пашня испорчена (дёрн/земля), а мотыги нет — положите мотыгу в сундук 1 «Всё для робота»",
       "Положите мотыгу в сундук 1 «Всё для робота»: робот возьмёт её сам и вспашет клетку.")
     return false
   end
   ok = t and L.placeStick("air")
   if ok then
     st.needHoe = nil
-    unwarn("hoe"); unwarn("till" .. c.key)
+    unwarn("hoe" .. c.key); unwarn("till" .. c.key)
     st.stat.tilled = (st.stat.tilled or 0) + 1
     L.log("Клетка " .. c.key .. ": пашня стала дёрном — вспахал мотыгой и поставил палку")
     return true
@@ -621,7 +621,7 @@ local function restock()
   if not L.find("hoe") then
     L.takeFrom(function(stk) return L.kindOf(stk) == "hoe" end, 1)
     if L.find("hoe") then
-      st.needHoe = nil; unwarn("hoe"); unwarn("nohoe"); L.log("Взял мотыгу из сундука 1")
+      st.needHoe = nil; unwarn("nohoe"); L.log("Взял мотыгу из сундука 1")
     else
       warn("nohoe", "Нет мотыги: положите 1 мотыгу в сундук 1 «Всё для робота» (сорняк может испортить пашню — робот вспашет сам)")
     end

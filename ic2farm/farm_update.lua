@@ -5,7 +5,7 @@
 -- новые встают на место, пишется upd.flag (state=trial). boot.lua после 3 неудачных запусков возвращает old/.
 local fs = require("filesystem")
 local M = {}
-M.VERSION = "1.2.0"
+M.VERSION = "1.3.0"
 
 -- Adler-32 без битовых операций (работает и в Lua 5.2, и в 5.3). yield() — чтобы OC не ругался на долгий счёт.
 function M.adler(s, a, b, yield)

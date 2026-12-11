@@ -1,4 +1,4 @@
--- farm_pc.lua : ic2farm — ПРОГРАММА ПК (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.2.0
+-- farm_pc.lua : ic2farm — ПРОГРАММА ПК (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.3.0
 -- Пульт роботов IC2: режимы (3x3 вывод семян / 3x3 улучшение 31/31/1 / 9x9 вывод семян), культура,
 -- инструкция «Подготовьте поле» со схемой, проверка поля роботом, журнал, план, «Намутилось», обновление по сети.
 -- Запуск: farm          — пульт с кнопками (касание экрана). Обычно запускается сам при включении ПК.
@@ -467,7 +467,7 @@ function S.robot(addr)
     local txt, bg, fg = robotState(addr)
     if not core:online(addr) then
       ui:fill(2, 3, ui.w - 2, 4, COL.bad)
-      ui:text(4, 3, ui:cut("НЕТ СВЯЗИ С РОБОТОМ" .. (core:silence(addr) and (" — уже " .. mins(core:silence(addr))) or ""), ui.w - 6), COL.yel, COL.bad)
+      ui:text(4, 3, ui:cut("НЕТ СВЯЗИ" .. (core:silence(addr) and (" — уже " .. mins(core:silence(addr))) or "") .. " (чанк не загружен?)", ui.w - 6), COL.yel, COL.btn2)
       ui:text(4, 5, ui:cut("Разрядился, выключен, далеко или нет беспроводной карты.", ui.w - 6), COL.text, COL.bad)
       if st.tg then ui:text(4, 6, ui:cut("Последнее: " .. sname(st.tg) .. ", " .. phaseText(rec.kind, st.ph), ui.w - 6), COL.text, COL.bad) end
     else
@@ -1481,27 +1481,43 @@ end
 -- журнал робота: весь файл, прокрутка
 function S.log(addr)
   -- 1.1.0: на ПК хранится не больше ~240 строк на робота — читаем файл целиком; если диск ПК не пишет — строки из памяти
-  local s = { live = true, lines = {}, gen = nil, mgen = nil, top = 1, follow = true, scrollAt = 0, mem = false, addr = addr }
+  -- 1.3.0: экран сам решает, когда перерисоваться (не чаще раза в секунду и только если строки изменились),
+  -- всё чтение и рисование — под pcall: битая строка или сбой чтения не роняет экран и не выкидывает в меню.
+  local s = { live = false, lines = {}, gen = nil, mgen = nil, top = 1, follow = true, scrollAt = 0, mem = false, addr = addr, chkAt = -1e9 }
   local ROWS = ui.h - 6
   local W = ui.w - 2
   local function load()
-    local t = {}
-    local f = io.open(core:logPath(addr, 0), "r")
-    if f then for l in f:lines() do t[#t + 1] = l end; f:close() end
-    local m = core:rtOf(addr).mem or {}
-    s.mem = (core.diskErr ~= nil and #m > 0) or (#t == 0 and #m > 0)
-    s.lines = s.mem and m or t
+    local ok = pcall(function()
+      local t = {}
+      local f = io.open(core:logPath(addr, 0), "r")
+      if f then
+        for l in f:lines() do t[#t + 1] = l end
+        f:close()
+      end
+      while #t > 400 do table.remove(t, 1) end
+      local m = core:rtOf(addr).mem or {}
+      s.mem = (core.diskErr ~= nil and #m > 0) or (#t == 0 and #m > 0)
+      s.lines = s.mem and m or t
+    end)
+    if not ok then s.lines = core:rtOf(addr).mem or s.lines or {}; s.mem = true end
   end
   local function nLines() return #s.lines end
   local function wrapLine(l)
-    local t = {}
-    if l == "" then return { "" } end
-    while unicode.len(l) > W do
-      t[#t + 1] = unicode.sub(l, 1, W)
-      l = "  " .. unicode.sub(l, W + 1)
-    end
-    t[#t + 1] = l
-    return t
+    l = tostring(l or "")
+    local ok, t = pcall(function()
+      local t = {}
+      if l == "" then return { "" } end
+      local guard = 0
+      while unicode.len(l) > W and guard < 20 do
+        t[#t + 1] = unicode.sub(l, 1, W)
+        l = "  " .. unicode.sub(l, W + 1)
+        guard = guard + 1
+      end
+      t[#t + 1] = l
+      return t
+    end)
+    if ok then return t end
+    return { N.safeU(l):sub(1, W) }
   end
   local function lineColor(l)
     if l:find("!!", 1, true) or l:find("Сбой", 1, true) or l:find("ОШИБКА", 1, true) or l:find("НЕТ СВЯЗИ", 1, true) or l:find("ТРЕВОГА", 1, true) then return COL.bad end
@@ -1517,13 +1533,29 @@ function S.log(addr)
   end
   function s.open() core:beep(1000, 0.15); load(); s.gen, s.mgen = core.logGen[addr], core:rtOf(addr).memGen end
   function s.tick()
+    local t = now()
+    if t - s.chkAt < 1 and t >= s.chkAt then return end
+    s.chkAt = t
     -- прокрутил и 30 с ничего не трогал — снова «слежу за концом»
-    if not s.follow and now() - s.scrollAt > 30 then s.follow = true; dirty = true end
-    if refresh() and s.follow then dirty = true end
+    if not s.follow and t - s.scrollAt > 30 then s.follow = true; dirty = true end
+    local ok, ch = pcall(refresh)
+    if ok and ch and s.follow then dirty = true end
   end
+  local drawBody
   function s.draw()
     local rec = core:rec(addr)
     if not rec then pop(); return end
+    local ok, err = pcall(drawBody, rec)
+    if not ok then
+      pcall(function()
+        ui:clear("ЛОГ")
+        ui:para(3, 3, ui.w - 6, "Не получилось показать журнал (" .. tostring(err) .. "). Нажмите КОНЕЦ или НАЗАД.", COL.warn)
+      end)
+    end
+    ui:bar({ { "pgup", "▲▲", COL.btn }, { "up", "▲", COL.btn }, { "down", "▼", COL.btn }, { "pgdn", "▼▼", COL.btn },
+      { "end", "КОНЕЦ", COL.ok }, { "back", "НАЗАД", COL.sel } })
+  end
+  drawBody = function(rec)
     local n = nLines()
     header("ЛОГ: " .. rec.name .. "   строк: " .. n .. (s.mem and "   (из памяти ПК)" or ""))
     if n == 0 then
@@ -1556,8 +1588,6 @@ function S.log(addr)
       ui:fill(ui.w - 38, ui.h - 4, 38, 1, COL.warn)
       ui:text(ui.w - 37, ui.h - 4, ui:cut("ПРОКРУЧЕНО — нажми КОНЕЦ  " .. s.top .. "/" .. n, 37), COL.black, COL.warn)
     end
-    ui:bar({ { "pgup", "▲▲", COL.btn }, { "up", "▲", COL.btn }, { "down", "▼", COL.btn }, { "pgdn", "▼▼", COL.btn },
-      { "end", "КОНЕЦ", COL.ok }, { "back", "НАЗАД", COL.sel } })
   end
   local function scroll(d)
     local n = nLines()
@@ -1573,7 +1603,7 @@ function S.log(addr)
     elseif id == "down" then scroll(1)
     elseif id == "pgup" then scroll(-(ROWS - 2))
     elseif id == "pgdn" then scroll(ROWS - 2)
-    elseif id == "end" then s.follow = true; dirty = true end
+    elseif id == "end" then s.follow = true; s.chkAt = -1e9; pcall(load); dirty = true end
   end
   function s.key(self, ch, code)
     if code == 200 then scroll(-1) elseif code == 208 then scroll(1)

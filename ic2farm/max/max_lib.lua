@@ -14,7 +14,7 @@ L.DIR = FARM_DIR or (L.HOME .. "/data/max3")
 L.STATE = L.DIR .. "/max_state.dat"
 L.LOG = L.DIR .. "/max.log"
 L.POS = FARM_POS or (L.HOME .. "/pos.dat")
-L.VERSION = "1.2.0"
+L.VERSION = "1.3.0"
 
 local function loadMod(name)
   local fn, err = loadfile(L.HOME .. "/" .. name .. ".lua")

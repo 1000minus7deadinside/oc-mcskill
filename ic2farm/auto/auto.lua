@@ -871,17 +871,24 @@ local function repairCell(c, why)
   return false
 end
 -- пашня пропала (стала землёй): чаще всего — нет воды в 4 блоках от клетки
+-- 1.3.0: игрок сам готовит поле и видит воду — пашня могла пропасть и по другой причине (сломали, баг).
+-- С мотыгой робот вспахивает снова; клетку бросает, только если пашня пропала 6 раз за час.
 local function noteRevert(c)
   st.revert = st.revert or {}
+  st.revertAt = st.revertAt or {}
+  local t = L.now()
+  local at = st.revertAt[c.key]
+  if not at or t - at > 3600 or t < at then st.revert[c.key] = 0; st.revertAt[c.key] = t end
   local n = (st.revert[c.key] or 0) + 1
   st.revert[c.key] = n
-  L.log("Пашня в " .. c.key .. " снова стала землёй (" .. n .. "-й раз) — вспахиваю заново.")
+  L.log("Пашня в " .. c.key .. " пропала (" .. n .. "-й раз за час) — вспахиваю заново и ставлю палку.")
+  local lim = L.findTool("hoe") and 6 or 2
   local any, dry = 0, 0
-  for _, v in pairs(st.revert) do any = any + 1; if v >= 2 then dry = dry + 1 end end
-  if n >= 2 or any >= 5 then
-    L.alert("dry", "Пашня пропадает — проверь воду вокруг поля: вода должна быть не дальше 4 блоков от каждой грядки (клетка " .. c.key .. ").", 600)
+  for _, v in pairs(st.revert) do if v > 0 then any = any + 1 end; if v >= lim then dry = dry + 1 end end
+  if n >= 3 then
+    L.alert("dry", "Пашня в клетке " .. c.key .. " пропадает уже " .. n .. "-й раз за час — вспахиваю снова. Если часто: проверьте воду рядом (не дальше 4 блоков).", 600)
   end
-  if n >= 2 then
+  if n >= lim then
     if dry <= 4 and any < 10 then
       -- одна-две сухие клетки (например центр далеко от воды): не тратить на них семена
       st.skip = st.skip or {}

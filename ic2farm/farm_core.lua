@@ -15,6 +15,7 @@ C.ERRKEEP = 100
 C.ERRKEEP_LOW = 30
 C.LOWKB = 96             -- «диск ПК почти полон», если свободно меньше
 C.ALARM = 300            -- тревога: 5 минут
+C.LOSTNOTE = 60          -- 1.3.0: «нет связи» в журнал — только после минуты тишины (микролаги не в счёт)
 C.TOTALKB = 640          -- общий потолок: журналы + журналы ошибок + побочные семена всех роботов на диске ПК
 
 local function readTable(p)
@@ -236,8 +237,27 @@ end
 function C:onLog(from, rec, b)
   local ep = N.str(b.ep, 40)
   if not ep or type(b.l) ~= "table" then return end
+  -- 1.3.0: пакет СТАРОЙ эпохи (опоздал, повтор после перезагрузки робота) — эти строки уже были: подтвердить и
+  -- ничего не писать (раньше ПК переключался туда-обратно и записывал строки повторно)
+  if rec.ep ~= ep and type(rec.eps) == "table" then
+    for _, o in ipairs(rec.eps) do
+      if o == ep then
+        local mx = 0
+        for i = 1, math.min(#b.l, 200) do local e = b.l[i]; local s = type(e) == "table" and N.num(e.s, 0); if s and s > mx then mx = s end end
+        if self.net then self.net:send(from, "ack", { ep = ep, s = mx }) end
+        return
+      end
+    end
+  end
   -- новая «эпоха» (робот перезагрузился — номера строк с 1): принимаем заново, ничего не теряем
-  if rec.ep ~= ep then rec.ep = ep; rec.last = 0; self:touch() end
+  if rec.ep ~= ep then
+    if rec.ep then
+      rec.eps = type(rec.eps) == "table" and rec.eps or {}
+      table.insert(rec.eps, 1, rec.ep)
+      while #rec.eps > 6 do table.remove(rec.eps) end
+    end
+    rec.ep = ep; rec.last = 0; self:touch()
+  end
   local rt = self:rtOf(from)
   if rt.memEp ~= ep then rt.memEp, rt.memS = ep, 0 end
   local last = tonumber(rec.last) or 0
@@ -247,7 +267,14 @@ function C:onLog(from, rec, b)
     local e = b.l[i]
     local s = type(e) == "table" and N.num(e.s, 0) or nil
     if s and s > last then
-      local m = N.str(e.m, 400) or ""
+      -- пропуск перед этой строкой (буфер робота переполнился, пока не было связи): одна спокойная строка
+      local g = N.num(e.g, 1, 1e6)
+      if g then
+        local l = N.fmtTime(N.num(e.t, 0), self.cfg.tz) .. "  [ПК] ... робот долго был без связи: " .. math.floor(g) .. " строк журнала не дошли (буфер робота переполнился)"
+        out[#out + 1] = l
+        if s > memS then mem[#mem + 1] = l end
+      end
+      local m = N.safeU(N.str(e.m, 400) or "")
       local line = N.fmtTime(N.num(e.t, 0), self.cfg.tz) .. "  " .. m
       out[#out + 1] = line
       if s > memS then mem[#mem + 1] = line; memS = s end
@@ -255,7 +282,7 @@ function C:onLog(from, rec, b)
     end
   end
   if #out > 0 then
-    local dr = N.num(b.dr, 1)
+    local dr = N.num(b.dr, 1)          -- робот 1.2.0
     if dr then
       local l = N.fmtTime(N.realNow(self.dir), self.cfg.tz) .. "  [ПК] ... робот долго был без связи: " .. math.floor(dr) .. " строк журнала не сохранились (буфер робота переполнился)"
       table.insert(out, 1, l); if #mem > 0 then table.insert(mem, 1, l) end
@@ -314,6 +341,13 @@ function C:handle(from, typ, b)
     self.gone[from] = nil
   end
   local rt = self:rtOf(from)
+  -- робот снова отвечает (любой пакет): одна спокойная строка «связь снова есть»
+  if rt.lost and self.cfg.robots[from] then
+    local m = rt.lostAt and math.floor((self:now() - rt.lostAt) / 60 + 0.5) or nil
+    rt.lost, rt.lostAt = nil, nil
+    self.changed = true
+    self:note(from, "Связь снова есть" .. (m and m >= 1 and (" (не было " .. m .. " мин)") or "") .. ".")
+  end
   if typ == "st" then
     local name = N.str(b.n, 40)
     local kind = N.str(b.k, 10)
@@ -360,10 +394,7 @@ function C:handle(from, typ, b)
         rt.ttAsk = t; self:cmd(from, "tres", {})
       end
     end
-    if not wasOn then
-      self.changed = true
-      if rt.lost then self:note(from, "Связь с роботом восстановлена."); rt.lost = nil end
-    end
+    if not wasOn then self.changed = true end
     self.changed = true
   elseif typ == "log" then
     local rec = self.cfg.robots[from]
@@ -729,10 +760,8 @@ function C:alarmOf(addr)
   local st = r.st or {}
   if rec.man or rec.pz or st.s == "manual" or st.s == "pause" or st.s == "test" or st.pz then return nil end
   local t = self:now()
-  if not self:online(addr) then
-    if rec.run and r.seen > -1e8 and t - r.seen > C.ALARM then return "нет связи больше 5 мин" end
-    return nil
-  end
+  -- 1.3.0: нет связи — НЕ тревога: чаще всего чанк с роботом просто не загружен (все вышли с сервера)
+  if not self:online(addr) then return nil end
   local running = st.s == "run" or st.s == "restart" or st.s == "stopping"
   if not running then return nil end
   if (tonumber(st.ia) or 0) > C.ALARM then return "ничего не делает больше 5 мин (завис?)" end
@@ -757,7 +786,12 @@ function C:problems(addr)
   local al = self:alarmOf(addr)
   if al then add("ТРЕВОГА: " .. al .. ".", "Подойдите к роботу. Если завис — «СТОП» или «ЖЁСТКАЯ ОСТАНОВКА», потом «ПУСК».", true) end
   if not self:online(addr) then
-    if r.seen > -1e8 or rec.run then add("Нет связи с роботом.", "Чанк с роботом выгружен или робот выключен. ПК будит его сам; если не помогло — подойдите и включите робота.", true) end
+    if r.seen > -1e8 or rec.run then
+      local sil = self:silence(addr)
+      local m = sil and math.floor(sil / 60) or nil
+      add("Нет связи" .. (m and m >= 1 and (" " .. m .. " мин") or "") .. " (чанк не загружен?).",
+        "Обычно это не ошибка: чанк с роботом выгружен (рядом никого нет) — робот продолжит, когда чанк загрузится. ПК будит его сам. Если долго и игроки рядом — подойдите и включите робота.", false)
+    end
     return P
   end
   if st.s == "manual" then add("Робот остановлен вручную (в консоли #).", "Нажмите «ВКЛЮЧИТЬ ПРОГРАММУ» или наберите на роботе farm.", false) end
@@ -820,7 +854,7 @@ function C:tick()
           r.wakeN = (r.wakeN or 0) + 1
           self.wakeN = (self.wakeN or 0) + 1
           pcall(self.net.wake, self.net, a)
-          if r.wakeN == 1 and r.seen > -1e8 then self:note(a, "Робот молчит — бужу по сети (сторож). Если чанк выгружен — проснётся, когда чанк загрузится.") end
+          -- (одна спокойная строка — при потере связи, см. ниже; сторож будит молча)
         end
       elseif self:online(a) then r.wakeN = 0 end
     end
@@ -846,10 +880,12 @@ function C:tick()
     -- пропавшие роботы: заметка в журнал один раз
     for _, a in ipairs(self.cfg.order) do
       local r = self:rtOf(a)
-      if r.seen > -1e8 and not self:online(a) and not r.lost then
+      local sil = self:silence(a)
+      if sil and sil >= C.LOSTNOTE and not r.lost then
         r.lost = true
+        r.lostAt = r.seen
         self.changed = true
-        self:note(a, "НЕТ СВЯЗИ с роботом (больше " .. N.ONLINE .. " с без ответа).")
+        self:note(a, "нет связи " .. math.floor(sil / 60 + 0.5) .. " мин (чанк не загружен?) — жду, бужу по сети.")
       end
     end
   end

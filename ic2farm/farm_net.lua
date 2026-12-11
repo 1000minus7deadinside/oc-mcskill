@@ -6,7 +6,7 @@ local serialization = require("serialization")
 local computer = require("computer")
 
 local N = {}
-N.VERSION = "1.2.0"
+N.VERSION = "1.3.0"
 N.PORT = 4713
 N.PROTO = "IC2FARM"
 N.MAXP = 6000        -- байт данных в одном пакете (лимит OC 8192 на весь пакет)
@@ -88,12 +88,37 @@ function N.cutU(s, n)
   return s
 end
 
+-- 1.3.0: убрать битые UTF-8 байты (обрезанная посередине буква ломала экран ЛОГ)
+function N.safeU(s)
+  s = tostring(s or "")
+  if not s:find("[\128-\255]") then return s end
+  local out, i, len = {}, 1, #s
+  while i <= len do
+    local c = s:byte(i)
+    local n = (c < 0x80 and 1) or (c >= 0xC2 and c < 0xE0 and 2) or (c >= 0xE0 and c < 0xF0 and 3) or (c >= 0xF0 and c < 0xF5 and 4) or 0
+    local ok = n > 0 and i + n - 1 <= len
+    if ok then for k = i + 1, i + n - 1 do local b = s:byte(k); if b < 0x80 or b > 0xBF then ok = false; break end end end
+    if ok then out[#out + 1] = s:sub(i, i + n - 1); i = i + n else out[#out + 1] = "?"; i = i + 1 end
+  end
+  return table.concat(out)
+end
+
 ---------------------------------------------------------------- реальное время
 -- время сервера (секунды с 1970, UTC): по дате изменения файла на диске.
+-- 1.3.0: сверка раз в минуту (было раз в 10 мин) и сразу после «провала» — чанк был выгружен или сервер стоял:
+-- uptime компьютера тогда не идёт, а реальное время идёт, и строки журнала получали старое время.
 local clockOff, clockAt = nil, -1e9
+local gapO, gapU = nil, nil
 function N.realNow(dir)
   local up = computer.uptime()
-  if clockOff == nil or up - clockAt > 600 then
+  local gap = false
+  local okT, ot = pcall(os.time)
+  if okT and type(ot) == "number" then
+    -- os.time() в OpenComputers — игровое время (72 игровые секунды = 1 реальная): идёт, пока сервер работает
+    if gapO and (ot - gapO) / 72 - (up - gapU) > 20 then gap = true end
+    gapO, gapU = ot, up
+  end
+  if clockOff == nil or gap or up - clockAt > 60 then
     clockAt = up
     pcall(function()
       local fs = require("filesystem")

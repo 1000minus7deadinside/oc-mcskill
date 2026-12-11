@@ -17,7 +17,7 @@ L.STATE = L.DIR .. "/auto_state.dat"
 L.LOG = L.DIR .. "/auto.log"
 L.POS = FARM_POS or (L.HOME .. "/pos.dat")
 L.MUT = L.DIR .. "/auto_mut.dat"
-L.VERSION = "1.2.0"
+L.VERSION = "1.3.0"
 L.TRAVEL = 2
 
 local function loadMod(name)
