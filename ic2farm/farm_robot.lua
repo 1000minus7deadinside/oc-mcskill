@@ -1,4 +1,4 @@
--- farm_robot.lua : ic2farm — РОБОТ (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.1.0
+-- farm_robot.lua : ic2farm — РОБОТ (OpenComputers 1.7.10, OpenOS, Lua 5.2). Версия 1.2.0
 -- Запускается загрузчиком /home/farm/boot.lua при включении робота (автозапуск). Управление — только с ПК:
 -- режим (3x3 вывод семян / 3x3 улучшение 31/31/1 / 9x9 вывод семян), культура, старт/стоп, проверка поля,
 -- обновление по сети (файлы приходят с ПК, проверяются, старые остаются в /home/farm/old для отката).
@@ -1532,6 +1532,8 @@ local function makeEnv()
   end
   env.FARM_DISKFULL = diskFull
   env.FARM_SIDE = sideAdd
+  -- 1.2.0: проблема поля от программы (нет мотыги, клетка не вспахивается) -> ЖУРНАЛ ОШИБОК, вердикт ПОЛЕ
+  env.FARM_PROBLEM = function(m, fix) return jAdd({ m = tostring(m), v = "field", fix = fix and tostring(fix) or nil, w = "работа на поле" }) end
   env.loadfile = function(path, mode, e)
     if type(path) ~= "string" then return nil, "плохой путь" end
     local f, why = io.open(path, "r")

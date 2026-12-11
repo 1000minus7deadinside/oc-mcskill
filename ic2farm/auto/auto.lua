@@ -753,8 +753,27 @@ local function restock()
     if cfg.useWeedEx and L.count("weedex") == 0 then list[#list + 1] = { kind = "weedex", want = 1, opt = true } end
     if L.count("fert") < 8 then list[#list + 1] = { kind = "fert", want = 64 - L.count("fert"), opt = true } end
     if L.count("hydr") == 0 then list[#list + 1] = { kind = "hydr", want = 1, opt = true } end
+    -- 1.2.0: мотыга — если сорняк/засуха испортят пашню, робот вспашет её сам
+    if not L.findTool("hoe") then list[#list + 1] = { kind = "hoe", want = 1, opt = true } end
+  end
+  if st.needHoe and not L.findTool("hoe") and (not st.hoeTry or L.now() - st.hoeTry > 120 or L.now() < st.hoeTry) then
+    st.hoeTry = L.now()
+    list[#list + 1] = { kind = "hoe", want = 1, opt = true }
   end
   if #list > 0 then fetch(list) end
+  -- мотыга появилась: клетки, пропущенные из-за «нет пашни», попробовать снова (робот вспашет сам)
+  if st.needHoe and L.findTool("hoe") then
+    st.needHoe = nil
+    local n = 0
+    for k, v in pairs(st.skip or {}) do if v == "нет пашни" then st.skip[k] = nil; n = n + 1 end end
+    if st.verify and st.verify.p then
+      local keep = {}
+      for _, p in ipairs(st.verify.p) do if p.k ~= "farm" then keep[#keep + 1] = p end end
+      st.verify.p = keep
+    end
+    if n > 0 then L.log("Взял мотыгу — снова беру клетки без пашни (" .. n .. "), вспашу сам."); rebuildField() end
+    save()
+  end
 end
 local function fetchSeeds(limit)
   st.plantables = st.plantables or {}
@@ -837,7 +856,12 @@ local function repairCell(c, why)
   -- ic2farm: поле чинит игрок. Клетку пока пропустить, на ПК — точная причина и кнопка «Проверить снова».
   st.skip = st.skip or {}
   st.skip[c.key] = "нет пашни"
-  local t = "Клетка " .. c.key .. ": пашня пропала (" .. tostring(why) .. "). Вспашите её мотыгой и нажмите «Проверить снова»"
+  local noHoe = not L.findTool("hoe")
+  if noHoe then st.needHoe = true end
+  local t = "Клетка " .. c.key .. ": пашня пропала (" .. tostring(why) .. "). " ..
+    (noHoe and "Положите мотыгу в сундук 1 «Всё для робота» (робот вспашет сам) или вспашите вручную" or "Вспашите её мотыгой") ..
+    " и нажмите «Проверить снова»"
+  if FARM_PROBLEM then pcall(FARM_PROBLEM, t, noHoe and "Положите мотыгу в сундук 1 «Всё для робота»." or "Вспашите клетку вручную и нажмите «Проверить снова».") end
   st.verify = st.verify or { ok = true, p = {} }
   st.verify.p = st.verify.p or {}
   st.verify.p[#st.verify.p + 1] = { key = c.key, x = c.x, z = c.z, k = "farm", t = t }

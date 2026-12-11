@@ -14,7 +14,7 @@ L.DIR = FARM_DIR or (L.HOME .. "/data/max3")
 L.STATE = L.DIR .. "/max_state.dat"
 L.LOG = L.DIR .. "/max.log"
 L.POS = FARM_POS or (L.HOME .. "/pos.dat")
-L.VERSION = "1.1.0"
+L.VERSION = "1.2.0"
 
 local function loadMod(name)
   local fn, err = loadfile(L.HOME .. "/" .. name .. ".lua")
@@ -38,11 +38,50 @@ function L.need()
     return false, "нет компонентов: " .. table.concat(miss, ", ") ..
       " (robot = это должен быть робот; inventory_controller = Улучшение «Контроллер инвентаря»; geolyzer = Геоанализатор как улучшение робота)"
   end
-  L.R = require("robot")
-  L.IC = component.inventory_controller
+  -- 1.2.0: кэш описаний слотов (как в auto_lib). getStackInInternalSlot и select стоят 1 тик каждый: без кэша
+  -- одно «сорвать» (снимок + сравнение инвентаря) занимало ~3 с. Описание слота верно, пока не изменилось число
+  -- предметов (robot.count — мгновенный) и пока с выбранным слотом ничего не делали.
+  local R0 = require("robot")
+  local R = setmetatable({}, { __index = R0 })
+  for _, n in ipairs({ "swing", "swingUp", "swingDown", "use", "useUp", "useDown", "place", "placeUp", "placeDown",
+    "drop", "dropUp", "dropDown", "suck", "suckUp", "suckDown", "transferTo" }) do
+    local f = R0[n]
+    if f then R[n] = function(a, ...)
+      local r = table.pack(f(a, ...))
+      L.touch(n == "transferTo" and a or nil)
+      return table.unpack(r, 1, r.n)
+    end end
+  end
+  R.select = function(slot)
+    if slot == nil then
+      if not L.selC then L.selC = R0.select() end
+      return L.selC
+    end
+    if slot == L.selC then return slot end
+    L.selC = R0.select(slot)
+    return L.selC
+  end
+  L.R = R
+  local IC0 = component.inventory_controller
+  local IC = setmetatable({}, { __index = IC0 })
+  for _, n in ipairs({ "suckFromSlot", "dropIntoSlot", "equip" }) do
+    local f = IC0[n]
+    if f then IC[n] = function(...) local r = table.pack(f(...)); L.touch(); return table.unpack(r, 1, r.n) end end
+  end
+  L.IC = IC
   L.GEO = component.geolyzer
+  L.selC = nil
+  L.slotCache = {}
+  L.invSize = nil
   return true
 end
+L.slotCache = {}
+-- что-то сделали с выбранным слотом (и слотом extra): забыть их описание. Выбранный неизвестен — забыть всё.
+function L.touch(extra)
+  if L.selC then L.slotCache[L.selC] = nil else L.slotCache = {} end
+  if extra then L.slotCache[extra] = nil end
+end
+function L.forgetInv() L.slotCache = {}; L.selC = nil end
 
 ---------------------------------------------------------------- журнал / время
 L.quiet = false
@@ -172,17 +211,29 @@ L.kinds = {
   fert    = function(n, l) return n:find("fertilizer") ~= nil or l:find("удобр") ~= nil end,
   hydr    = function(n, l) return n:find("hydrant") ~= nil or n:find("hydration") ~= nil or l:find("гидрат") ~= nil end,
   trowel  = function(n, l) return n:find("trowel") ~= nil or l:find("тяпк") ~= nil or l:find("trowel") ~= nil end,
+  hoe     = function(n, l) return n:find("_hoe") ~= nil or n:find("hoe$") ~= nil or l:find("%f[%a]hoe%f[%A]") ~= nil or l:find("мотыг") ~= nil end,
 }
 function L.kindOf(st)
   if not st then return nil end
   local n, l = lower(st.name), lower(st.label)
-  for _, k in ipairs({ "bag", "stick", "weedex", "fert", "hydr", "trowel" }) do
+  for _, k in ipairs({ "bag", "stick", "weedex", "fert", "hydr", "trowel", "hoe" }) do
     if L.kinds[k](n, l) then return k end
   end
   return "other"
 end
-function L.size() return L.R.inventorySize() end
-function L.stack(slot) return L.IC.getStackInInternalSlot(slot) end
+function L.size()
+  if not L.invSize then L.invSize = L.R.inventorySize() end
+  return L.invSize
+end
+function L.stack(slot)
+  local n = L.R.count(slot)
+  if n == 0 then L.slotCache[slot] = nil; return nil end
+  local c = L.slotCache[slot]
+  if c and c.n == n then return c.st end
+  local st = L.IC.getStackInInternalSlot(slot)
+  L.slotCache[slot] = { n = n, st = st }
+  return st
+end
 function L.find(kind)
   for s = 1, L.size() do
     local st = L.stack(s)
@@ -315,11 +366,12 @@ function L.collect()
 end
 -- палка для культур: на воздух (над грядкой) — robot.placeDown (как ПКМ по верху грядки);
 -- по уже стоящей одиночной палке — useDown палками в «руке» (делает двойную палку)
-function L.placeStick()
+-- known = "air"/"stick": что под роботом, уже известно (без лишнего сканирования)
+function L.placeStick(known)
   local slot = L.find("stick")
   if not slot then return false, "нет палок для культур" end
-  local s = L.scan()
-  if s.kind == "air" then
+  local kind = known or L.scan().kind
+  if kind == "air" then
     local prev = L.R.select()
     L.R.select(slot)
     local ok, why = L.R.placeDown(sides.down)   -- сторона явно: без неё OC пробует и боковые грани (соседние клетки)
@@ -329,18 +381,32 @@ function L.placeStick()
   return L.withItem(slot, function() return L.R.useDown(sides.down) end)
 end
 -- двойная палка (кроссбридер). На воздухе: ставит палку и сразу превращает в двойную.
-function L.placeDouble()
-  local s = L.scan()
-  if s.kind == "air" then
-    local ok, why = L.placeStick()
+function L.placeDouble(known)
+  local kind = known or L.scan().kind
+  if kind == "air" then
+    local ok, why = L.placeStick("air")
     if not ok then return false, why end
-  elseif s.kind ~= "stick" then
-    return false, "клетка занята: " .. tostring(s.kind)
+  elseif kind ~= "stick" then
+    return false, "клетка занята: " .. tostring(kind)
   end
-  L.sleep(0.1) -- дать серверу поставить/обновить палку (лаг)
-  L.placeStick() -- по одиночной палке: станет двойной; по двойной: ничего не происходит
-  L.placeStick() -- повтор на случай, если предыдущий клик потерялся
+  L.placeStick("stick") -- по одиночной палке: станет двойной; по двойной: ничего не происходит
+  L.placeStick("stick") -- повтор на случай, если предыдущий клик потерялся (лаг)
   return true
+end
+-- мягкий блок на уровне палок (трава, цветы): его можно просто срезать
+local SOFT = { "tallgrass", "double_plant", "flower", "fern", "deadbush", "sapling", "mushroom", "snow_layer", "vine", "web", "reeds" }
+function L.isSoft(name)
+  local n = lower(tostring(name or ""))
+  for _, k in ipairs(SOFT) do if n:find(k, 1, true) then return true end end
+  return false
+end
+-- вспахать мотыгой: робот на высоте 2, под ним (h=1) пусто, ниже — дёрн/земля. Луч «use» проходит пустую
+-- клетку и достаёт до земли. Сразу после — палка (иначе пашня снова станет землёй). nil, "нет мотыги" — мотыги нет.
+function L.till()
+  local slot = L.find("hoe")
+  if not slot then return nil, "нет мотыги" end
+  local ok = L.withItem(slot, function() return L.R.useDown(sides.down) end)
+  return ok and true or false
 end
 function L.applyItem(kind)
   local slot = L.find(kind)

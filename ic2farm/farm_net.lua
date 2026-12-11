@@ -6,7 +6,7 @@ local serialization = require("serialization")
 local computer = require("computer")
 
 local N = {}
-N.VERSION = "1.1.0"
+N.VERSION = "1.2.0"
 N.PORT = 4713
 N.PROTO = "IC2FARM"
 N.MAXP = 6000        -- байт данных в одном пакете (лимит OC 8192 на весь пакет)

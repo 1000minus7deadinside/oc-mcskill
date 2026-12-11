@@ -7,6 +7,9 @@
 -- ic2farm: режим «3x3 улучшение до 31/31/1». Запускает пульт робота (farm_robot.lua), поле готовит игрок,
 -- робот его только проверяет (farm_check.lua). Сундуки — общая схема ic2farm:
 --   Р (0,0) зарядка, 1 (0,1) «Всё для робота», 2 (0,2) «Готовые семена», 3 (0,3) «Мусор», 4 (0,4) «Запас».
+-- 1.2.0: ПРОПОЛКА ПРЕЖДЕ ВСЕГО — быстрый облёт 9 клеток (сорняк/трава → сразу палка) перед любой медленной работой
+-- и между медленными шагами; кэш инвентаря (меньше медленных вызовов); потомок Gr 24+ срывается, как только
+-- даёт мешок (размер 3), а не ждёт зрелости; МОТЫГА: если сорняк превратил пашню в дёрн — вспахать и сразу палку.
 local args = { ... }
 local computer = require("computer")
 local event = require("event")
@@ -27,8 +30,10 @@ local GOAL_GR, GOAL_GA, GOAL_RE = 31, 31, 1
 local DEF = {
   pos = { home = { 0, 0 }, supply = { 0, 1 }, input = { 0, 1 }, output = { 0, 2 }, trash = { 0, 3 }, store = { 0, 4 } },
   startSeeds = 5, goalCopies = 2, copyWait = 30, spares = 3, safeGrowth = 23, matureTimeout = 120,
-  useWeedEx = true, fertilize = true, fertLow = 30, exLow = 40, sticksKeep = 96, produce = "trash",
-  lapPause1 = 3, lapPause2 = 0, chargeAt = 0.30, chargeTo = 0.95, homeEvery = 10,
+  useWeedEx = true, fertilize = true, fertLow = 30, exLow = 40, sticksKeep = 192, produce = "trash",
+  lapPause1 = 1, lapPause2 = 0, chargeAt = 0.30, chargeTo = 0.95, homeEvery = 10,
+  pickSize24 = 3,    -- потомок с ростом 24+ (ведёт себя как сорняк) срывается на этом размере, не дожидаясь зрелости
+  sweepEvery = 20,   -- при угрозе сорняка: облёт поля не реже, чем раз в столько секунд (и во время зарядки)
 }
 local cfg, st
 
@@ -45,6 +50,7 @@ local function loadCfg()
 end
 
 local function save() L.saveState(st) end
+local sweepHook   -- прополка между медленными шагами (задаётся ниже, в разделе «прополка»)
 
 ---------------------------------------------------------------- поле 3×3
 -- x = вперёд от дома (1..3), z = вправо (0..2). Родители: углы + центр. Скрещивание: середины сторон.
@@ -83,6 +89,16 @@ local function warn(key, msg)
   warns[key] = msg
 end
 local function unwarn(key) warns[key] = nil end
+-- проблема поля: на экран/СОСТОЯНИЕ (warn) + в ЖУРНАЛ ОШИБОК пульта (не чаще раза в 30 мин на ключ)
+local probAt = {}
+local function problem(key, msg, fix)
+  warn(key, msg)
+  local t = computer.uptime()
+  if FARM_PROBLEM and (not probAt[key] or t - probAt[key] > 1800) then
+    probAt[key] = t
+    pcall(FARM_PROBLEM, msg, fix)
+  end
+end
 
 ---------------------------------------------------------------- гены
 local function sname(id) return (D.ru(id or "?"):gsub(" %(.*%)$", "")) end
@@ -201,18 +217,73 @@ end
 local function noStick()
   warn("sticks", "НЕТ ПАЛОК! Роботу не хватает: палки для культур (2 стака). Положите в сундук 1 «Всё для робота»")
 end
-local function newDouble(c)
+-- палка на ПУСТУЮ клетку (под роботом воздух). Не ставится — значит пашня пропала (сорняк/трава сделали
+-- её дёрном): вспахать мотыгой и сразу палку. Нет мотыги / не вспахалось — сообщить (журнал + СОСТОЯНИЕ).
+local function stickOnAir(c)
   if not L.find("stick") then noStick(); return false end
-  local ok = L.placeDouble()
+  local ok = L.placeStick("air")
+  if ok then return true end
+  local s = L.scan()
+  if s.kind == "stick" or s.kind == "crop" or s.kind == "weed" then return true end   -- палка всё-таки встала (лаг)
+  if s.kind ~= "air" then return false end
+  local t, why = L.till()
+  if t == nil then
+    st.needHoe = true
+    problem("hoe", "Клетка " .. c.key .. ": пашня испорчена (дёрн/земля), а мотыги нет — положите мотыгу в сундук 1 «Всё для робота»",
+      "Положите мотыгу в сундук 1 «Всё для робота»: робот возьмёт её сам и вспашет клетку.")
+    return false
+  end
+  ok = t and L.placeStick("air")
+  if ok then
+    st.needHoe = nil
+    unwarn("hoe"); unwarn("till" .. c.key)
+    st.stat.tilled = (st.stat.tilled or 0) + 1
+    L.log("Клетка " .. c.key .. ": пашня стала дёрном — вспахал мотыгой и поставил палку")
+    return true
+  end
+  problem("till" .. c.key, "Клетка " .. c.key .. ": не вспахивается мотыгой (под ней не земля/дёрн?) — вспашите вручную",
+    "Посмотрите клетку " .. c.key .. ": под палкой должна быть пашня. Вспашите мотыгой или замените блок землёй.")
+  return false
+end
+-- палка (+ крест на клетке скрещивания) на клетку c. known — что под роботом (air/stick), если уже известно
+local function newDouble(c, known)
+  if not L.find("stick") then noStick(); return false end
+  local kind = known or L.scan().kind
+  local ok
+  if kind == "air" then
+    ok = stickOnAir(c)
+    if ok then L.placeStick("stick"); L.placeStick("stick") end
+  else
+    ok = L.placeDouble(kind)
+  end
   local r = rec(c) or {}
   st.cells[c.key] = r
   r.child = nil
-  if ok then r.dbl = true; local s = L.scan(); care(s) end
+  if ok then r.dbl = true; r.clk = 0 end
   return ok
 end
-local function newSingle()
+local function newSingle(c, known)
   if not L.find("stick") then noStick(); return false end
-  return L.placeStick()
+  local kind = known or L.scan().kind
+  if kind == "air" then return stickOnAir(c) end
+  if kind == "stick" then return true end
+  return false
+end
+
+-- на уровне палок не палка и не растение: трава/цветок — срезать и сразу палку; твёрдый блок — сказать игроку
+local function otherCell(c, s)
+  if L.isSoft(s.block) then
+    local r = rec(c)
+    if c.t == "P" and r and r.id then L.log("!! Трава вытеснила родителя " .. c.key .. " (" .. gtxt(r) .. ")") end
+    L.swing()
+    st.stat.grass = (st.stat.grass or 0) + 1
+    st.weedAt = L.now()
+    L.log("Клетка " .. c.key .. ": трава (" .. tostring(s.block) .. ") — срезал, ставлю палку")
+    unwarn("cell" .. c.key)
+    if c.t == "X" then newDouble(c, "air") else st.cells[c.key] = nil; newSingle(c, "air") end
+    return
+  end
+  warn("cell" .. c.key, "Клетка " .. c.key .. ": там блок " .. tostring(s.block) .. " (нужна грядка)")
 end
 
 local stopFatal = false
@@ -239,11 +310,12 @@ local function plantInto(c, slot, replace)
     if info and info.id == st.target then registerDrops(diff, info) end
     if old and old.id then L.log("Убрал родителя " .. c.key .. " (" .. gtxt(old) .. ")") end
     st.cells[c.key] = nil
-    s = L.scan()
+    s = { kind = "air" }
   end
+  if s.kind == "other" and L.isSoft(s.block) then L.swing(); s = { kind = "air" } end
   if s.kind == "air" then
-    if not newSingle() then return false end
-    s = L.scan()
+    if not newSingle(c, "air") then return false end
+    s = { kind = "stick" }
   end
   if s.kind ~= "stick" then
     warn("cell" .. c.key, "Клетка " .. c.key .. ": не сажается (" .. tostring(s.block or s.kind) .. ")")
@@ -329,7 +401,7 @@ local function multiply(c, s)
   local diff = L.swing()
   local slots = registerDrops(diff, info)
   st.cells[c.key] = nil
-  newSingle()
+  newSingle(c, "air")
   st.stat.mult = (st.stat.mult or 0) + 1
   L.log("Один родитель: сорвал зрелый " .. gtxt(info) .. " -> мешков " .. #slots .. " (размножаю)")
   if #slots == 0 then
@@ -344,15 +416,16 @@ local function parentCell(c, s)
   if s.kind == "air" then
     if r and r.id then L.log("!! Родитель " .. c.key .. " пропал (" .. gtxt(r) .. ")") end
     st.cells[c.key] = nil
-    -- пустая грядка рядом с растением Gr 24+ зарастает травой (грядка портится) — в фазе 2 ставим палку
-    if st.phase == 2 then newSingle() end
+    -- пустая грядка зарастает травой / сорняк делает её дёрном — сразу палка (1.2.0: в любой фазе)
+    newSingle(c, "air")
     return
   end
   if s.kind == "weed" then
     if r and r.id then L.log("!! Сорняк съел родителя " .. c.key .. " (" .. gtxt(r) .. ")") end
     L.swing(); st.cells[c.key] = nil
     st.stat.weeds = (st.stat.weeds or 0) + 1
-    newSingle()
+    st.weedAt = L.now()
+    newSingle(c, "air")
     return
   end
   if s.kind == "stick" then
@@ -373,7 +446,7 @@ local function parentCell(c, s)
     care(s)
     return
   end
-  if s.kind == "other" then warn("cell" .. c.key, "Клетка " .. c.key .. ": там блок " .. tostring(s.block) .. " (нужна грядка)") end
+  if s.kind == "other" then otherCell(c, s) end
 end
 
 -- нужен ли потомок: "goal" (31/31/0–1), "parent" (лучше худшего родителя) или nil (срезать)
@@ -388,7 +461,7 @@ end
 
 local function cutHere(c, why)
   L.swing()
-  newDouble(c)
+  newDouble(c, "air")
   st.stat.cut = (st.stat.cut or 0) + 1
   if why then L.log(why) end
 end
@@ -398,7 +471,7 @@ local function pickChild(c, s, r)
   local p = childPurpose(s)
   local diff = L.swing()
   local slots = registerDrops(diff, info)
-  newDouble(c)
+  newDouble(c, "air")
   save()
   if p == nil then
     L.log("Потомок " .. gtxt(info) .. " уже не нужен — срезал")
@@ -418,26 +491,28 @@ end
 local function crossCell(c, s)
   local r = rec(c) or {}
   st.cells[c.key] = r
-  if s.kind == "air" then r.child = nil; newDouble(c); return end
+  if s.kind == "air" then r.child = nil; newDouble(c, "air"); return end
   if s.kind == "stick" then
     if r.child then L.log("!! Потомок в " .. c.key .. " пропал"); r.child = nil end
-    -- каждый заход ещё раз тыкаем палкой (независимо от r.dbl): геоанализатор не отличает одиночную палку
-    -- от двойной. Одиночная станет двойной; двойная не меняется, палка не тратится.
-    if L.find("stick") then
-      L.placeStick()
-      r.dbl = true
-    elseif not r.dbl then
-      noStick()
+    -- ещё раз тыкаем палкой: геоанализатор не отличает одиночную палку от двойной. Одиночная станет двойной;
+    -- двойная не меняется, палка не тратится. 1.2.0: не каждый заход, а если крест не наш или раз в 4 обхода.
+    r.clk = (r.clk or 0) + 1
+    if not r.dbl or r.clk >= 4 then
+      if L.find("stick") then
+        L.placeStick("stick")
+        r.dbl = true; r.clk = 0
+      elseif not r.dbl then
+        noStick()
+      end
     end
-    care(s)
     return
   end
   if s.kind == "weed" then
     r.child = nil
-    -- пока на поле меньше 2 родителей, скрещивания нет: слабый сорняк (рост < 24) не трогаем, палки целее
-    if parentsOf(st.target) < 2 and (s.gr or 0) < 24 then return end
-    L.swing(); newDouble(c)
+    -- 1.2.0: сорняк убирается всегда (взрослый сорняк превращает пашню в дёрн)
+    L.swing(); newDouble(c, "air")
     st.stat.weeds = (st.stat.weeds or 0) + 1
+    st.weedAt = L.now()
     return
   end
   if s.kind == "crop" then
@@ -458,7 +533,9 @@ local function crossCell(c, s)
       return
     end
     r.child.gr, r.child.ga, r.child.re = s.gr, s.ga, s.re
-    if mature(s) or L.now() - r.child.at > cfg.matureTimeout * 60 then
+    -- рост 24+ на размере 2+ — уже «сорняк»: заражает соседей. Срываем, как только даёт мешок (размер 3), не ждём зрелости
+    local weedy = (s.gr or 0) >= 24 and (s.size or 1) >= math.min(cfg.pickSize24, s.maxSize or 99)
+    if mature(s) or weedy or L.now() - r.child.at > cfg.matureTimeout * 60 then
       r.child = nil
       pickChild(c, s, r)
     else
@@ -466,7 +543,7 @@ local function crossCell(c, s)
     end
     return
   end
-  if s.kind == "other" then warn("cell" .. c.key, "Клетка " .. c.key .. ": там блок " .. tostring(s.block) .. " (нужна грядка)") end
+  if s.kind == "other" then otherCell(c, s) end
 end
 
 ---------------------------------------------------------------- склад
@@ -479,7 +556,7 @@ local function chestHere(name)
   unwarn("chest" .. name)
   return true
 end
-local KEEPKIND = { stick = true, weedex = true, fert = true, hydr = true, trowel = true }
+local KEEPKIND = { stick = true, weedex = true, fert = true, hydr = true, trowel = true, hoe = true }
 -- КОПИЯ ЛУЧШЕГО СЕМЕНИ: лишний мешок (робот его выбросил бы) с генами лучше, чем уже лежит в сундуке 4 «Запас»,
 -- кладётся туда — страховка, если поле погибнет. Нужные роботу мешки не отдаются. Нет сундука 4 — пропуск.
 local function backupBest(keep)
@@ -540,6 +617,15 @@ local function restock()
     L.takeFrom(function(stk) return L.kindOf(stk) == "stick" end, need)
   end
   if L.count("stick") < 8 then noStick() else unwarn("sticks") end
+  -- мотыга: если сорняк превратит пашню в дёрн, робот вспашет клетку сам
+  if not L.find("hoe") then
+    L.takeFrom(function(stk) return L.kindOf(stk) == "hoe" end, 1)
+    if L.find("hoe") then
+      st.needHoe = nil; unwarn("hoe"); unwarn("nohoe"); L.log("Взял мотыгу из сундука 1")
+    else
+      warn("nohoe", "Нет мотыги: положите 1 мотыгу в сундук 1 «Всё для робота» (сорняк может испортить пашню — робот вспашет сам)")
+    end
+  else unwarn("nohoe") end
   if cfg.useWeedEx and not L.find("weedex") then
     L.takeFrom(function(stk) return L.kindOf(stk) == "weedex" end, 1)
     if not L.find("weedex") then warn("weedex", "Роботу не хватает: Weed-EX (2–3 шт.). Положите в сундук 1 «Всё для робота»") else unwarn("weedex") end
@@ -601,6 +687,12 @@ local function charge(force)
   local warned = false
   while L.energyFrac() < cfg.chargeTo and not L.stopRequested do
     L.sleep(2)
+    -- зарядка долгая: при угрозе сорняка вылетать на прополку (энергии на облёт хватает) и возвращаться
+    if sweepHook and L.energyFrac() > 0.2 then
+      local x0, z0 = L.pos.x, L.pos.z
+      sweepHook()
+      if L.pos.x ~= x0 or L.pos.z ~= z0 then goPos("home"); t0, e0 = L.now(), computer.energy() end
+    end
     if not warned and L.now() - t0 > 20 and computer.energy() <= e0 + 1 then
       warn("charger", "Зарядка не заряжает: дай энергию и включи рычаг (редстоун)")
       warned = true
@@ -609,11 +701,15 @@ local function charge(force)
   end
   if not warned then unwarn("charger") end
 end
+local function between() if sweepHook then sweepHook() end end
 local function homeRun()
+  between()
   validateBags()
   dumpTrash()
+  between()
   restock()
   takeStart()
+  between()
   charge(L.energyFrac() < cfg.chargeTo - 0.05)
   goPos("home")
   st.homeAge = 0
@@ -621,7 +717,8 @@ local function homeRun()
 end
 local function needHome()
   if L.energyFrac() < cfg.chargeAt then return true end
-  if L.count("stick") < 8 then return true end
+  if L.count("stick") < 16 then return true end
+  if st.needHoe and (st.homeAge or 0) > 120 then return true end
   if L.freeSlots() < 3 then return true end
   if (st.homeAge or 0) > cfg.homeEvery * 60 then return true end
   if emptyParents() > 0 and #plantables() == 0 and (st.homeAge or 0) > 60 then return true end
@@ -652,7 +749,7 @@ local function draw(noClear)
   end
   print("      робот и сундуки здесь  ↓  (+ = скрещивание)")
   local S = st.stat
-  print(string.format("Потомков %d  оставил %d  срезал %d  сорняк %d", S.children or 0, S.kept or 0, S.cut or 0, S.weeds or 0))
+  print(string.format("Потомков %d  оставил %d  срезал %d  сорняк %d  трава %d  вспахал %d", S.children or 0, S.kept or 0, S.cut or 0, S.weeds or 0, S.grass or 0, S.tilled or 0))
   print(string.format("Мешков 31/31/1: %d из %d   работа %.1f ч", goalCount(), cfg.goalCopies, (S.work or 0) / 3600))
   print(string.format("Энергия %d%%  Палки %d  Weed-EX %d  Удобр. %d",
     math.floor(L.energyFrac() * 100), L.count("stick"), L.count("weedex"), L.count("fert")))
@@ -741,6 +838,61 @@ local function goalReady()
   return false
 end
 
+---------------------------------------------------------------- прополка
+local lastSeen = {}   -- key -> когда клетку последний раз смотрели (в памяти)
+local sweepAt = 0
+-- угроза сорняка: фаза 2, недавно был сорняк/трава, или на поле растение/потомок с ростом 24+
+local function threat()
+  if st.phase == 2 then return true end
+  local now = L.now()
+  if st.weedAt and now >= st.weedAt and now - st.weedAt < 900 then return true end
+  for _, c in ipairs(CELLS) do
+    local r = rec(c)
+    if r and ((r.gr or 0) >= 24 or (r.child and (r.child.gr or 0) >= 24)) then return true end
+  end
+  return false
+end
+-- быстрый облёт 9 клеток: только сорняк, трава, пустая клетка и «сорняковый» потомок (рост 24+).
+-- Остальное (уход, сбор, посадка) — в обычном обходе. maxAge: клетки, которые смотрели позже, — пропустить.
+local function sweep(maxAge)
+  maxAge = maxAge or 0
+  local now = L.now()
+  local a, b = BY[ROUTE[1]], BY[ROUTE[#ROUTE]]
+  local da = math.abs(L.pos.x - a.x) + math.abs(L.pos.z - a.z)
+  local db = math.abs(L.pos.x - b.x) + math.abs(L.pos.z - b.z)
+  local from, to, stp = 1, #ROUTE, 1
+  if db < da then from, to, stp = #ROUTE, 1, -1 end
+  local fixed = 0
+  for i = from, to, stp do
+    local c = BY[ROUTE[i]]
+    if not (lastSeen[c.key] and now >= lastSeen[c.key] and now - lastSeen[c.key] < maxAge) then
+      L.go(c.x, c.z)
+      local s = L.scan()
+      lastSeen[c.key] = L.now()
+      local bad = s.kind == "weed" or s.kind == "air" or (s.kind == "other" and L.isSoft(s.block))
+      if not bad and s.kind == "crop" and c.t == "X" and (s.gr or 0) >= 24 then
+        local r = rec(c)
+        bad = not (r and r.child) or (s.size or 1) >= math.min(cfg.pickSize24, s.maxSize or 99)
+      end
+      if bad then
+        fixed = fixed + 1
+        if c.t == "P" then parentCell(c, s) else crossCell(c, s) end
+      end
+      if stopFatal then return end
+    end
+  end
+  sweepAt = L.now()
+  st.stat.sweeps = (st.stat.sweeps or 0) + 1
+  if fixed > 0 then save() end
+end
+-- между медленными шагами: если есть угроза сорняка и облёта давно не было — облететь
+local function sweepIfDue()
+  if stopFatal or L.stopRequested then return end
+  local now = L.now()
+  if threat() and (now < sweepAt or now - sweepAt >= cfg.sweepEvery) then sweep(5) end
+end
+sweepHook = sweepIfDue
+
 ---------------------------------------------------------------- обход
 local function lap()
   local dir = st.lapDir or 1
@@ -750,12 +902,14 @@ local function lap()
     local c = BY[ROUTE[i]]
     L.go(c.x, c.z)
     local s = L.scan()
+    lastSeen[c.key] = L.now()
     if s.kind == "unknown" then
       warn("geo", "Геоанализатор не отвечает: " .. tostring(s.err))
     elseif c.t == "P" then parentCell(c, s) else crossCell(c, s) end
     if stopFatal then return end
   end
   st.lapDir = -dir
+  sweepAt = L.now()
   fillParents()
   st.stat.laps = (st.stat.laps or 0) + 1
 end
@@ -768,13 +922,17 @@ local function verifyField()
   for _, k in ipairs(ROUTE) do cells[#cells + 1] = BY[k] end
   local spec = { cells = cells, water = cfg.water or { { 2, -1 } }, ore = cfg.ore, mode = "max3" }
   while true do
-    if L.count("stick") < 9 then
+    if L.count("stick") < 9 or not L.find("hoe") then
       goPos("supply")
-      if chestHere("supply") then L.takeFrom(function(stk) return L.kindOf(stk) == "stick" end, 2) end
+      if chestHere("supply") then
+        if L.count("stick") < 9 then L.takeFrom(function(stk) return L.kindOf(stk) == "stick" end, 2) end
+        if not L.find("hoe") then L.takeFrom(function(stk) return L.kindOf(stk) == "hoe" end, 1) end
+      end
       if L.count("stick") < 9 then noStick() end
     end
     local A = {
-      go = function(x, z) L.go(x, z) end, scan = L.scan, placeStick = L.placeStick, geo = L.GEO,
+      go = function(x, z) L.go(x, z) end, scan = L.scan, placeStick = function() return L.placeStick() end, geo = L.GEO,
+      till = L.find("hoe") and function() return L.till() end or nil,
       hasStick = function() return L.find("stick") ~= nil end,
       clear = function() L.swing() end, log = L.log, sleep = L.sleep,
     }
@@ -806,7 +964,9 @@ local function runLoop()
   if not (st.verify and st.verify.ok) then
     if not verifyField() then goPos("home"); save(); return end
   end
+  sweep(0)      -- прополка прежде всего: до сундуков и анализа
   homeRun()
+  sweep(0)
   local last = L.now()
   while not L.stopRequested and not stopFatal do
     lap()
@@ -818,11 +978,15 @@ local function runLoop()
     if stopFatal then break end
     updatePhase()
     if goalReady() then save(); finish(); return end
-    if needHome() then homeRun() end
+    if needHome() then
+      homeRun()
+      if threat() then sweep(0) end
+    end
     save()
     draw()
-    local p = (st.phase == 2) and cfg.lapPause2 or cfg.lapPause1
-    if parentsOf(st.target) == 0 and #plantables() == 0 then p = math.max(p, 10) end
+    local hot = threat()
+    local p = (st.phase == 2 or hot) and cfg.lapPause2 or cfg.lapPause1
+    if parentsOf(st.target) == 0 and #plantables() == 0 and not hot then p = math.max(p, 10) end
     L.sleep(math.max(0.05, p))
   end
   goPos("home")
