@@ -13,12 +13,54 @@ local function col(c, fallbackWhite)
   if depth == 1 then return fallbackWhite and 0xFFFFFF or 0x000000 end
   return c
 end
+-- Кэш сегментов по строкам: при записи выкидываем любые пересекающиеся куски,
+-- иначе fill с x=1 затирает карточки, а их старые ключи кэша пропускают перерисовку.
+local function clipRow(y, x, x2)
+  local row = cache[y]
+  if not row then return end
+  local out = {}
+  for i = 1, #row do
+    local seg = row[i]
+    if seg.x2 < x or seg.x > x2 then
+      out[#out + 1] = seg
+    else
+      if seg.x < x then
+        local nw = x - seg.x
+        out[#out + 1] = { x = seg.x, x2 = x - 1, s = L.usub(seg.s, 1, nw), fg = seg.fg, bg = seg.bg }
+      end
+      if seg.x2 > x2 then
+        local skip = x2 - seg.x + 1
+        out[#out + 1] = { x = x2 + 1, x2 = seg.x2, s = L.usub(seg.s, skip + 1, L.ulen(seg.s)), fg = seg.fg, bg = seg.bg }
+      end
+    end
+  end
+  cache[y] = out
+end
+local function alreadyShown(y, x, x2, s, fg, bg)
+  local row = cache[y]
+  if not row then return false end
+  for i = 1, #row do
+    local seg = row[i]
+    if seg.x == x and seg.x2 == x2 and seg.s == s and seg.fg == fg and seg.bg == bg then
+      for j = 1, #row do
+        local o = row[j]
+        if o ~= seg and not (o.x2 < x or o.x > x2) then return false end
+      end
+      return true
+    end
+  end
+  return false
+end
 local function put(x, y, s, fg, bg)
   if y < 1 or y > U.H or x > U.W or s == "" then return end
-  local k = y * 512 + x
-  local sig = s .. "\0" .. fg .. "\0" .. bg
-  if cache[k] == sig then return end
-  cache[k] = sig
+  local w = L.ulen(s)
+  if w <= 0 then return end
+  local x2 = x + w - 1
+  if alreadyShown(y, x, x2, s, fg, bg) then return end
+  clipRow(y, x, x2)
+  local row = cache[y]
+  if not row then row = {}; cache[y] = row end
+  row[#row + 1] = { x = x, x2 = x2, s = s, fg = fg, bg = bg }
   if fg ~= curFg then gpu.setForeground(col(fg, true)); curFg = fg end
   if bg ~= curBg then gpu.setBackground(col(bg, false)); curBg = bg end
   gpu.set(x, y, s)
@@ -130,16 +172,18 @@ local function drawNav(S)
     x = x + n
   end
   local lastY = U.navHeight()
+  local st = (S.me and "МЭ ●" or "МЭ ✕") .. " " .. L.clock(S.cfg.tz)
+  local rx = U.W - L.ulen(st) + 1
   if y < lastY then
     for yy = y, lastY do
       local xx = (yy == y) and x or 1
-      if xx <= U.W then put(xx, yy, string.rep(" ", U.W - xx + 1), th.fg, th.title_bg) end
+      local xEnd = (yy == lastY and rx > 1) and (rx - 1) or U.W
+      if xx <= xEnd then put(xx, yy, string.rep(" ", xEnd - xx + 1), th.fg, th.title_bg) end
     end
   elseif x <= U.W then
-    put(x, y, string.rep(" ", U.W - x + 1), th.fg, th.title_bg)
+    local xEnd = (rx > 1) and (rx - 1) or U.W
+    if x <= xEnd then put(x, y, string.rep(" ", xEnd - x + 1), th.fg, th.title_bg) end
   end
-  local st = (S.me and "МЭ ●" or "МЭ ✕") .. " " .. L.clock(S.cfg.tz)
-  local rx = U.W - L.ulen(st) + 1
   if rx > 1 then put(rx, lastY, st, S.me and th.ok or th.bad, th.title_bg) end
 end
 
@@ -161,8 +205,20 @@ end
 function U.drawHome(S)
   local th = S.cfg.theme
   local x0, y0, aw, ah = U.area()
-  U.fill(S, x0, y0, aw, ah, th.bg)
+  -- Не заливаем всю область: карточки сами красят свои ряды, а фон уже дан U.clear
+  -- при смене раскладки. Иначе fill с x=1 пересекается с кэшем карточек.
   U.line(S, x0, y0, aw, "  Монитор МЭ  ·  выбери раздел", th.accent, th.bg)
+  local cols = (aw >= 100) and 4 or 2
+  local cw = math.floor(aw / cols)
+  local ch = 4
+  local rowsN = math.ceil(8 / cols)
+  local cardsBottom = y0 + 2 + rowsN * ch - 1
+  if y0 + 1 <= y0 + ah - 1 then
+    put(x0, y0 + 1, string.rep(" ", aw), th.fg, th.bg)
+  end
+  for yy = cardsBottom + 1, y0 + ah - 1 do
+    put(x0, yy, string.rep(" ", aw), th.fg, th.bg)
+  end
   local cards = {
     { id = "items", t = "Предметы", d = "Склад МЭ, поиск, закрепление на очках" },
     { id = "fluids", t = "Жидкости", d = "Все жидкости сети и HUD" },
@@ -173,9 +229,6 @@ function U.drawHome(S)
     { id = "robots", t = "Роботы", d = "Беспроводное управление" },
     { id = "settings", t = "Настройки", d = "Сети МЭ, тревога, модули" },
   }
-  local cols = (aw >= 100) and 4 or 2
-  local cw = math.floor(aw / cols)
-  local ch = 4
   for i, c in ipairs(cards) do
     local coln = (i - 1) % cols
     local row = math.floor((i - 1) / cols)
@@ -186,6 +239,16 @@ function U.drawHome(S)
       put(x, y, fit("  " .. c.t, cw - 1), th.title_fg, th.tab_on_bg)
       put(x, y + 1, fit("  " .. c.d, cw - 1), th.fg, bg)
       put(x, y + 2, fit("", cw - 1), th.fg, bg)
+      if coln < cols - 1 then
+        put(x + cw - 1, y, " ", th.fg, th.bg)
+        put(x + cw - 1, y + 1, " ", th.fg, th.bg)
+        put(x + cw - 1, y + 2, " ", th.fg, th.bg)
+      elseif x + cw - 1 <= x0 + aw - 1 then
+        put(x + cw - 1, y, string.rep(" ", x0 + aw - (x + cw - 1)), th.fg, th.bg)
+        put(x + cw - 1, y + 1, string.rep(" ", x0 + aw - (x + cw - 1)), th.fg, th.bg)
+        put(x + cw - 1, y + 2, string.rep(" ", x0 + aw - (x + cw - 1)), th.fg, th.bg)
+      end
+      if y + 3 <= y0 + ah - 1 then put(x0, y + 3, string.rep(" ", aw), th.fg, th.bg) end
       U.hit(x, y, x + cw - 2, y + 2, { nav = c.id })
     end
   end
@@ -205,12 +268,18 @@ function U.drawList(S, y, h, rows, selected)
   local th = S.cfg.theme
   local x0, _, aw = U.area()
   S.listScroll = S.listScroll or 0
-  local maxs = math.max(0, #rows - h)
+  local n = (rows and rows.n) or #(rows or {})
+  local function rowAt(idx)
+    if not rows then return nil end
+    if rows.at then return rows.at(idx) end
+    return rows[idx]
+  end
+  local maxs = math.max(0, n - h)
   if S.listScroll > maxs then S.listScroll = maxs end
   if S.listScroll < 0 then S.listScroll = 0 end
   for i = 1, h do
     local idx = i + S.listScroll
-    local r = rows[idx]
+    local r = rowAt(idx)
     if r then
       local on = selected == idx
       local bg = on and th.sel or th.bg
@@ -233,8 +302,10 @@ function U.drawPopup(S)
   local h = math.min(U.H - 4, 4 + #lines + ((#btns > 0) and 2 or 0))
   local x = math.floor((U.W - w) / 2) + 1
   local y = math.floor((U.H - h) / 2) + 1
-  for r = 0, h - 1 do put(x, y + r, string.rep(" ", w), th.fg, th.title_bg) end
   put(x, y, fit(" " .. (p.title or ""), w), th.title_fg, th.tab_on_bg)
+  for r = 1, h - 1 do
+    put(x, y + r, string.rep(" ", w), th.fg, th.title_bg)
+  end
   for i, ln in ipairs(lines) do
     if i <= h - 3 then put(x, y + i, fit(" " .. ln, w), th.fg, th.title_bg) end
   end
@@ -292,7 +363,11 @@ function U.touch(S, x, y)
     return
   end
   if not h then S.focus = nil; return end
-  if h.nav then S.page = h.nav; S.listScroll = 0; S.popup = nil; S.focus = nil; S.layoutDirty = true; return end
+  if h.nav then
+    S.page = h.nav; S.listScroll = 0; S.popup = nil; S.focus = nil; S.layoutDirty = true
+    if S.needListsForPage then S.needListsForPage(S.page) end
+    return
+  end
   if h.search then S.focus = "search"; return end
   local mod = S.modById and S.modById[S.page]
   if mod and mod.onTouch then mod.onTouch(S, x, y, h) end

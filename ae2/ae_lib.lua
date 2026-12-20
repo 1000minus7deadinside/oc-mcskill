@@ -6,9 +6,10 @@ local unicode = require("unicode")
 local fs = require("filesystem")
 
 local L = {}
-L.VERSION = "2.0"
+L.VERSION = "2.0.1"
 L.DIR = "/home/ae/"
 L.CONF = L.DIR .. "ae_conf.lua"
+L.SCAN_MEM_MIN = 192 * 1024
 
 ---------------------------------------------------------------- текст и числа
 function L.ulen(s) return unicode.len(tostring(s or "")) end
@@ -157,15 +158,47 @@ function L.deepcopy(t)
   local r = {}; for k, v in pairs(t) do r[k] = L.deepcopy(v) end; return r
 end
 local MERGE = { alarm = true, auto = true, log = true, theme = true, books = true, robots = true, hud = true }
+function L.themeV2()
+  local paths = { L.DIR .. "ae_cfg.lua", "ae_cfg.lua", "ae2/ae_cfg.lua" }
+  for _, p in ipairs(paths) do
+    local f = io.open(p, "r")
+    if f then
+      f:close()
+      local def = dofile(p)
+      return L.deepcopy(def.theme)
+    end
+  end
+  error("нет ae_cfg.lua для темы v2")
+end
+function L.migrateTheme(cfg)
+  cfg.theme = cfg.theme or {}
+  local bg = tonumber(cfg.theme.bg)
+  if bg == nil or bg == 0 then
+    cfg.theme = L.themeV2()
+  else
+    local v2 = L.themeV2()
+    for k, v in pairs(v2) do
+      if cfg.theme[k] == nil then cfg.theme[k] = v end
+    end
+  end
+  cfg.themeVersion = 2
+  return cfg
+end
 function L.loadConf()
   local def = dofile(L.DIR .. "ae_cfg.lua")
   local user, err = L.loadTable(L.CONF)
-  if not user then return def, (err ~= "нет файла") and err or nil end
+  if not user then
+    def.themeVersion = def.themeVersion or 2
+    return def, (err ~= "нет файла") and err or nil
+  end
+  local userTV = tonumber(user.themeVersion) or 0
   for k, v in pairs(user) do
     if MERGE[k] and type(v) == "table" and type(def[k]) == "table" then
       for k2, v2 in pairs(v) do def[k][k2] = v2 end
     else def[k] = v end
   end
+  if userTV < 2 then L.migrateTheme(def) end
+  def.themeVersion = def.themeVersion or 2
   return def
 end
 function L.saveConf(cfg)
@@ -337,27 +370,54 @@ function ME:responding()
   local ok, list = self:pcall("getItemsInNetwork", { name = "minecraft:stone", damage = 0 })
   return ok and type(list) == "table"
 end
--- полный список предметов (ограниченный по типам, чтобы не съесть ОЗУ)
-function ME:listItems(maxTypes)
+function L.freeMemory()
+  local ok, n = pcall(computer.freeMemory)
+  if ok then return tonumber(n) or 0 end
+  return 0
+end
+function L.heavyScanOk(need)
+  need = need or L.SCAN_MEM_MIN
+  local free = L.freeMemory()
+  if free > 0 and free < need then return false, free end
+  return true, free
+end
+-- обойти сырой список МЭ и сразу отпустить его, не держа raw/NBT
+function ME:foreachItem(maxTypes, fn)
   maxTypes = maxTypes or 4000
+  local okMem, free = L.heavyScanOk()
+  if not okMem then
+    return nil, "мало ОЗУ (" .. math.floor((free or 0) / 1024) .. " КБ): полный скан сети пропущен"
+  end
   local ok, list = self:pcall("getItemsInNetwork")
   if not ok then return nil, list end
   local n = len(list)
-  local out, total = {}, 0
   local cap = math.min(n, maxTypes)
   for i = 1, cap do
     local s = list[i]
-    if type(s) == "table" and s.name then
+    list[i] = nil
+    if type(s) == "table" then fn(s, i) end
+    if i % 400 == 0 and os.sleep then os.sleep(0) end
+  end
+  for i = cap + 1, n do list[i] = nil end
+  list = nil
+  collectgarbage("collect")
+  return n
+end
+-- полный список предметов: только name/damage/label/size/craft, без raw и NBT
+function ME:listItems(maxTypes)
+  maxTypes = maxTypes or 4000
+  local out, total = {}, 0
+  local n, err = self:foreachItem(maxTypes, function(s)
+    if s.name then
       local sz = tonumber(s.size) or 0
       total = total + sz
       out[#out + 1] = {
         name = s.name, damage = s.damage, label = s.label or s.name, size = sz,
-        craft = s.isCraftable == true, raw = s,
+        craft = s.isCraftable == true,
       }
     end
-    if i % 400 == 0 then os.sleep(0) end
-  end
-  list = nil
+  end)
+  if not n then return nil, err end
   table.sort(out, function(a, b)
     local la, lb = L.lower(a.label or a.name), L.lower(b.label or b.name)
     if la ~= lb then return la < lb end
@@ -367,6 +427,10 @@ function ME:listItems(maxTypes)
 end
 function ME:listCraftables(maxN)
   maxN = maxN or 2000
+  local okMem, free = L.heavyScanOk()
+  if not okMem then
+    return nil, "мало ОЗУ (" .. math.floor((free or 0) / 1024) .. " КБ): скан шаблонов пропущен"
+  end
   local ok, list = self:pcall("getCraftables")
   if not ok then return nil, list end
   local n = len(list)
@@ -387,9 +451,10 @@ function ME:listCraftables(maxN)
         size = tonumber(stack.size) or 0, craft = true,
       }
     end
-    if i % 200 == 0 then os.sleep(0) end
+    if i % 200 == 0 and os.sleep then os.sleep(0) end
   end
   list = nil
+  collectgarbage("collect")
   table.sort(out, function(a, b) return L.lower(a.label or a.name) < L.lower(b.label or b.name) end)
   return out, n
 end
@@ -448,7 +513,7 @@ function ME:scan(o)
         end
       end
     end
-    if i % 500 == 0 then os.sleep(0) end   -- уступить время на очень больших сетях
+    if i % 500 == 0 and os.sleep then os.sleep(0) end   -- уступить время на очень больших сетях
   end
   list = nil
   return res
@@ -671,6 +736,27 @@ function L.filterList(list, q)
     if L.matchQuery(it, q) then out[#out + 1] = it end
   end
   return out
+end
+function L.sizeIndex(list)
+  local m = {}
+  for _, x in ipairs(list or {}) do
+    local k = L.key(x.name, x.damage)
+    m[k] = (m[k] or 0) + (tonumber(x.size) or 0)
+  end
+  return m
+end
+-- виртуальный список: форматирует только видимые строки
+function L.virtRows(src, fmtFn)
+  src = src or {}
+  return {
+    n = #src,
+    src = src,
+    at = function(i)
+      local it = src[i]
+      if not it then return nil end
+      return fmtFn(it, i)
+    end,
+  }
 end
 
 ---------------------------------------------------------------- закрепления HUD

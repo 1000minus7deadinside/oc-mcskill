@@ -68,13 +68,49 @@ local function reply(to, ok, msg)
   net:send(to, ok and "ack" or "err", { msg = msg, err = (not ok) and msg or nil })
 end
 
+local function readDefaultInterval()
+  for _, p in ipairs({ "/home/ae_robot/interval.txt", "/home/rprog/interval.txt" }) do
+    local f = io.open(p, "r")
+    if f then
+      local s = f:read("*l"); f:close()
+      local n = tonumber(s)
+      if n then return n end
+    end
+  end
+  return nil
+end
+
+local function writeDefaultInterval(n)
+  n = tonumber(n)
+  if n == nil then return false end
+  if n < 0 then n = 0 end
+  local f = io.open("/home/ae_robot/interval.txt", "w")
+  if not f then return false end
+  f:write(tostring(n), "\n"); f:close()
+  return true
+end
+
 local api = {}
 function api.shouldStop() return state.stop or not state.running end
-function api.sleep(t) 
-  local t0 = computer.uptime()
-  while computer.uptime() - t0 < (t or 0) do
+function api.sleep(t)
+  t = tonumber(t) or 0
+  -- Даже при t<=0 нужно уступить цикл, иначе OC рвёт программу «too long without yielding».
+  if t <= 0 then
     if api.shouldStop() then return false end
-    local ev = table.pack(event.pull(math.min(0.1, t0 + t - computer.uptime())))
+    local ev = table.pack(event.pull(0))
+    if ev[1] == "interrupted" then state.running = false; return false end
+    if ev[1] == "modem_message" then
+      local from, typ, body = net:accept(ev)
+      if from and typ == "cmd" and body and body.cmd == "stop" then state.stop = true; return false end
+    end
+    if os.sleep then os.sleep(0) end
+    return true
+  end
+  local t0 = computer.uptime()
+  while computer.uptime() - t0 < t do
+    if api.shouldStop() then return false end
+    local left = t0 + t - computer.uptime()
+    local ev = table.pack(event.pull(math.min(0.1, math.max(0, left))))
     if ev[1] == "interrupted" then state.running = false; return false end
     if ev[1] == "modem_message" then
       local from, typ, body = net:accept(ev)
@@ -108,7 +144,15 @@ local function startProg(name, args)
   stopProg()
   local mod, err = loadProg(name)
   if not mod then return false, err end
-  state.prog, state.progName, state.args, state.stop = mod, name, args or {}, false
+  args = args or {}
+  if args.interval == nil and args.delay ~= nil then args.interval = args.delay end
+  if args.interval == nil then
+    local d = readDefaultInterval()
+    if d ~= nil then args.interval = d end
+  elseif tonumber(args.interval) ~= nil then
+    writeDefaultInterval(args.interval)
+  end
+  state.prog, state.progName, state.args, state.stop = mod, name, args, false
   state.pstate = "запуск"
   if mod.start then
     local ok, e = pcall(mod.start, api, state.args)
@@ -131,7 +175,35 @@ local function writeProg(name, data)
   return true
 end
 
-print("Агент робота «" .. state.name .. "» порт " .. PORT .. ". Ctrl+C — выход.")
+local cli = { ... }
+if cli[1] == "interval" and cli[2] then
+  if writeDefaultInterval(cli[2]) then
+    print("Задержка клика/удара: " .. tostring(tonumber(cli[2]) or cli[2]) .. " с  (файл /home/ae_robot/interval.txt)")
+  else
+    print("Не удалось записать /home/ae_robot/interval.txt")
+  end
+  return
+end
+if cli[1] == "start" and cli[2] then
+  -- локальный запуск без ПК: agent start click 0.05
+  -- или: agent start click forward 0.15
+  local dir, interval = "forward", nil
+  if cli[3] == "up" or cli[3] == "down" or cli[3] == "forward" then
+    dir = cli[3]
+    interval = tonumber(cli[4])
+  else
+    interval = tonumber(cli[3])
+  end
+  local a = { dir = dir, interval = interval }
+  local ok, err = startProg(cli[2], a)
+  print(ok and ("Запущено " .. cli[2] .. ", interval=" .. tostring(a.interval or readDefaultInterval() or "по умолчанию")) or tostring(err))
+  if not ok then return end
+else
+  local def = readDefaultInterval()
+  print("Агент робота «" .. state.name .. "» порт " .. PORT .. ". Ctrl+C — выход.")
+  print("Локально: agent interval 0.05   |   agent start click 0.05")
+  if def ~= nil then print("Текущая задержка из interval.txt: " .. tostring(def) .. " с") end
+end
 announce()
 local nextHello = computer.uptime() + 3
 
@@ -147,7 +219,8 @@ while state.running do
       stopProg()
     end
   end
-  local ev = table.pack(event.pull(0.1))
+  -- пока программа крутится, не добавляем лишние 0.1 с поверх её собственной задержки
+  local ev = table.pack(event.pull(state.prog and 0 or 0.1))
   if ev[1] == "interrupted" then state.running = false
   elseif ev[1] == "modem_message" then
     local from, typ, body = net:accept(ev)

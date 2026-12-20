@@ -1,9 +1,39 @@
 -- click.lua : Клик (ПКМ). Держит выбранный предмет, пополняет стак, жмёт ПКМ.
--- args: dir = forward|up|down, mode = use|place, interval = секунды
+-- args: dir = forward|up|down, mode = use|place, interval|delay = секунды
+-- interval 0 или < 0.05 = флуд: всё равно уступаем цикл (sleep 0), без таймаута OC.
 local robot = require("robot")
 local component = require("component")
 
 local P = { id = "click", title = "Клик (ПКМ)", done = false }
+
+local function readCfgDelay()
+  for _, p in ipairs({ "/home/ae_robot/interval.txt", "/home/rprog/interval.txt" }) do
+    local f = io.open(p, "r")
+    if f then
+      local s = f:read("*l"); f:close()
+      local n = tonumber(s)
+      if n then return n end
+    end
+  end
+  return nil
+end
+
+function P.normDelay(v, default)
+  v = tonumber(v)
+  if v == nil then v = default end
+  if v == nil then v = 0.6 end
+  if v < 0 then v = 0 end
+  return v
+end
+
+function P.sleepDelay(api, delay)
+  delay = P.normDelay(delay, 0)
+  if delay < 0.05 then
+    api.sleep(0) -- уступка даже на флуде
+  else
+    api.sleep(delay)
+  end
+end
 
 local function inv()
   return component.inventory_controller
@@ -69,8 +99,10 @@ function P.start(api, args)
   P.dir = (args and args.dir) or "forward"
   P.mode = (args and args.mode) or "use"
   if P.mode == "hold" or P.mode == "single" then P.mode = "use" end
-  P.interval = tonumber(args and args.interval) or 0.6
-  api.setState("клик " .. P.dir)
+  local raw = args and (args.interval or args.delay)
+  if raw == nil then raw = readCfgDelay() end
+  P.interval = P.normDelay(raw, 0.6)
+  api.setState("клик " .. P.dir .. " " .. tostring(P.interval) .. "с")
 end
 
 function P.tick(api, args)
@@ -78,7 +110,7 @@ function P.tick(api, args)
   if not refill(api) then api.setState("нет предмета"); api.sleep(1); return end
   click(P.dir, P.mode)
   api.setState("клик " .. P.dir)
-  api.sleep(P.interval)
+  P.sleepDelay(api, P.interval)
 end
 
 function P.stop(api)

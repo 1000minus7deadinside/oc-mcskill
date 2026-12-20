@@ -3,20 +3,39 @@ local L = require("ae_lib")
 
 local M = { id = "craft", title = "Крафт", order = 30 }
 
-local function rowsOf(S)
-  local list = L.filterList(S.craftList or {}, S.search)
-  local rows = {}
-  for _, it in ipairs(list) do
-    local n = 0
-    for _, x in ipairs(S.itemList or {}) do
-      if x.name == it.name and (it.damage == nil or x.damage == it.damage) then n = n + (x.size or 0) end
+local function srcOf(S)
+  return L.filterList(S.craftList or {}, S.search)
+end
+
+local function countOf(S, it)
+  local idx = S.itemSizes
+  if idx then
+    local n = idx[L.key(it.name, it.damage)]
+    if n then return n end
+    if it.damage == nil then
+      local sum = 0
+      for _, x in ipairs(S.itemList or {}) do
+        if x.name == it.name then sum = sum + (x.size or 0) end
+      end
+      return sum
     end
-    rows[#rows + 1] = {
+    return 0
+  end
+  local n = 0
+  for _, x in ipairs(S.itemList or {}) do
+    if x.name == it.name and (it.damage == nil or x.damage == it.damage) then n = n + (x.size or 0) end
+  end
+  return n
+end
+
+local function rowsOf(S)
+  return L.virtRows(srcOf(S), function(it)
+    local n = countOf(S, it)
+    return {
       text = "  " .. (it.label or it.name) .. "  сейчас " .. L.num(n, S.cfg.fmt) .. "  [" .. L.idStr(it) .. "]",
       data = it,
     }
-  end
-  return rows
+  end)
 end
 
 local function drawOrder(S, U)
@@ -53,8 +72,16 @@ function M.draw(S, U)
   local x0, y0, aw, ah = U.area()
   U.line(S, x0, y0, aw, " Шаблоны автокрафта  ·  " .. tostring(#(S.craftList or {})), S.cfg.theme.accent)
   local y = U.drawSearch(S, y0 + 1, "что скрафтить")
+  if S.craftErr and not S.craftReady then
+    U.line(S, x0, y, aw, tostring(S.craftErr), S.cfg.theme.warn)
+    return
+  end
+  if not S.craftReady then
+    U.line(S, x0, y, aw, "Читаю шаблоны автокрафта…", S.cfg.theme.dim)
+    return
+  end
   local rows = rowsOf(S)
-  if #rows == 0 then U.line(S, x0, y, aw, "Нет шаблонов или сеть пуста", S.cfg.theme.dim); return end
+  if rows.n == 0 then U.line(S, x0, y, aw, "Нет шаблонов или сеть пуста", S.cfg.theme.dim); return end
   U.drawList(S, y, math.max(1, ah - 2), rows, S.selRow)
 end
 
@@ -73,8 +100,7 @@ function M.onTouch(S, x, y, h)
     return
   end
   if h.row and not S.craftPick then
-    local rows = rowsOf(S)
-    local it = rows[h.row] and rows[h.row].data
+    local it = srcOf(S)[h.row]
     if it then S.craftPick = it; S.craftAmt = 1; S.layoutDirty = true end
   end
 end
@@ -95,4 +121,5 @@ function M.onKey(S, ch, code)
   end
 end
 
+M.rowsOf = rowsOf
 return M

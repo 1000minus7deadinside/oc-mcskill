@@ -222,22 +222,30 @@ function B.describe(book, custom)
   return (book.label or "Чародейская книга") .. " [" .. kind .. "] " .. table.concat(names, ", ")
 end
 
--- items: список из ME:listItems (с полем raw)
+-- разобрать один стек книги в короткую запись без NBT/raw
+function B.ingestStack(stack, books, diag)
+  if type(stack) ~= "table" then return end
+  local raw = stack.raw or stack
+  if not (B.isBook(raw) or tostring(stack.name or raw.name) == "minecraft:enchanted_book") then return end
+  local p = B.parseStack(raw)
+  diag = diag or {}
+  if p.hidden then diag.hidden = (diag.hidden or 0) + (tonumber(stack.size or raw.size) or 1)
+  else diag.withNbt = (diag.withNbt or 0) + 1 end
+  books[#books + 1] = {
+    name = stack.name or raw.name, damage = stack.damage or raw.damage,
+    label = stack.label or raw.label or "Чародейская книга",
+    size = tonumber(stack.size or raw.size) or 0, ench = p.list, hidden = p.hidden, source = p.source,
+  }
+  diag.total = #books
+end
+
+-- items: список из ME:listItems (поле raw больше не хранится на основной сети)
 function B.scanItems(items)
-  local books, hidden, seenNbt = {}, 0, 0
+  local books, diag = {}, { hidden = 0, withNbt = 0, total = 0 }
   for _, it in ipairs(items or {}) do
-    local raw = it.raw or it
-    if B.isBook(raw) or tostring(it.name) == "minecraft:enchanted_book" then
-      local p = B.parseStack(raw)
-      if p.hidden then hidden = hidden + (tonumber(it.size) or 1)
-      else seenNbt = seenNbt + 1 end
-      books[#books + 1] = {
-        name = it.name, damage = it.damage, label = it.label or raw.label or "Чародейская книга",
-        size = tonumber(it.size) or 0, ench = p.list, hidden = p.hidden, source = p.source,
-      }
-    end
+    B.ingestStack(it, books, diag)
   end
-  return books, { hidden = hidden, withNbt = seenNbt, total = #books }
+  return books, diag
 end
 
 function B.filterBooks(books, cfgBooks)
