@@ -6,7 +6,7 @@ local unicode = require("unicode")
 local fs = require("filesystem")
 
 local L = {}
-L.VERSION = "2.0.1"
+L.VERSION = "2.0.2"
 L.DIR = "/home/ae/"
 L.CONF = L.DIR .. "ae_conf.lua"
 L.SCAN_MEM_MIN = 192 * 1024
@@ -400,7 +400,6 @@ function ME:foreachItem(maxTypes, fn)
   end
   for i = cap + 1, n do list[i] = nil end
   list = nil
-  collectgarbage("collect")
   return n
 end
 -- полный список предметов: только name/damage/label/size/craft, без raw и NBT
@@ -454,7 +453,6 @@ function ME:listCraftables(maxN)
     if i % 200 == 0 and os.sleep then os.sleep(0) end
   end
   list = nil
-  collectgarbage("collect")
   table.sort(out, function(a, b) return L.lower(a.label or a.name) < L.lower(b.label or b.name) end)
   return out, n
 end
@@ -817,6 +815,171 @@ function L.loadModules()
     return tostring(a.id) < tostring(b.id)
   end)
   return mods, errs
+end
+
+---------------------------------------------------------------- удаление программ на ПК
+-- Сканируем только пользовательские каталоги. Системные пути OpenOS и файлы монитора МЭ
+-- никогда не попадают в список и не удаляются.
+local UNINST_SYS = {
+  "/", "/bin", "/boot", "/dev", "/etc", "/lib", "/mnt", "/tmp", "/sbin", "/sys", "/proc",
+  "/usr", "/usr/lib", "/usr/man", "/usr/misc", "/init.lua",
+  "/home", "/home/ae", "/home/bin", "/home/.shrc", "/home/ae_conf.lua",
+  "/usr/bin",
+}
+local UNINST_SYS_PREFIX = {
+  "/bin", "/boot", "/dev", "/etc", "/lib", "/mnt", "/tmp", "/sbin", "/sys", "/proc",
+  "/usr/lib", "/usr/man", "/usr/misc", "/home/ae",
+}
+local UNINST_AE2 = {
+  ["/home/ae"] = true,
+  ["/home/ae_conf.lua"] = true,
+  ["/usr/bin/ae"] = true,
+  ["/usr/bin/ae.lua"] = true,
+  ["/usr/bin/ae_mod"] = true,
+  ["/usr/bin/ae_mod.lua"] = true,
+  ["/usr/bin/ae_test"] = true,
+  ["/usr/bin/ae_test.lua"] = true,
+  ["/home/bin/ae"] = true,
+  ["/home/bin/ae.lua"] = true,
+  ["/home/bin/ae_mod"] = true,
+  ["/home/bin/ae_mod.lua"] = true,
+  ["/home/bin/ae_test"] = true,
+  ["/home/bin/ae_test.lua"] = true,
+}
+L.UNINST_ROOTS = { "/home", "/usr/bin", "/home/bin" }
+
+function L.normPath(path)
+  path = tostring(path or ""):gsub("\\", "/")
+  if path:sub(1, 1) ~= "/" then path = "/" .. path end
+  path = path:gsub("/+", "/")
+  local parts = {}
+  for seg in path:gmatch("[^/]+") do
+    if seg == ".." then
+      if #parts > 0 then table.remove(parts) end
+    elseif seg ~= "." and seg ~= "" then
+      parts[#parts + 1] = seg
+    end
+  end
+  if #parts == 0 then return "/" end
+  return "/" .. table.concat(parts, "/")
+end
+
+local function underPrefix(path, prefix)
+  return path == prefix or path:sub(1, #prefix + 1) == prefix .. "/"
+end
+
+function L.isProtectedPath(path)
+  path = L.normPath(path)
+  if UNINST_AE2[path] then return true end
+  if underPrefix(path, "/home/ae") then return true end
+  for i = 1, #UNINST_SYS do
+    if path == UNINST_SYS[i] then return true end
+  end
+  for i = 1, #UNINST_SYS_PREFIX do
+    if underPrefix(path, UNINST_SYS_PREFIX[i]) then return true end
+  end
+  local underHome = underPrefix(path, "/home") and path ~= "/home"
+  local underUsrBin = underPrefix(path, "/usr/bin") and path ~= "/usr/bin"
+  if not underHome and not underUsrBin then return true end
+  return false
+end
+
+function L.formatSize(n)
+  n = math.floor(tonumber(n) or 0)
+  if n < 0 then n = 0 end
+  if n < 1024 then return tostring(n) .. " Б" end
+  local kb = n / 1024
+  if kb < 10 then return string.format("%.1f КБ", kb) end
+  return tostring(math.floor(kb + 0.5)) .. " КБ"
+end
+
+local function fsOf(fsApi)
+  return fsApi or fs
+end
+
+local function pathSize(fsApi, path, depth)
+  depth = depth or 0
+  if depth > 8 then return 0 end
+  local okd, isDir = pcall(fsApi.isDirectory, path)
+  if okd and isDir then
+    local total, n = 0, 0
+    local okl, iter = pcall(fsApi.list, path)
+    if okl and iter then
+      for name in iter do
+        n = n + 1
+        if n > 200 then break end
+        name = tostring(name or ""):gsub("/+$", "")
+        if name ~= "" and name ~= "." and name ~= ".." then
+          total = total + pathSize(fsApi, L.normPath(path .. "/" .. name), depth + 1)
+        end
+        if n % 40 == 0 and os.sleep then os.sleep(0) end
+      end
+    end
+    return total
+  end
+  local oks, sz = pcall(fsApi.size, path)
+  if oks then return tonumber(sz) or 0 end
+  return 0
+end
+
+local function addChildren(fsApi, dir, out, seen)
+  if not fsApi.exists or not fsApi.exists(dir) then return end
+  local okl, iter = pcall(fsApi.list, dir)
+  if not okl or type(iter) ~= "function" then return end
+  for name in iter do
+    name = tostring(name or ""):gsub("/+$", "")
+    if name ~= "" and name ~= "." and name ~= ".." then
+      local path = L.normPath(dir .. "/" .. name)
+      if not seen[path] and not L.isProtectedPath(path) then
+        seen[path] = true
+        local isDir = false
+        local okd, d = pcall(fsApi.isDirectory, path)
+        if okd then isDir = d and true or false end
+        out[#out + 1] = {
+          path = path,
+          name = name,
+          kind = isDir and "dir" or "file",
+          size = pathSize(fsApi, path),
+        }
+      end
+    end
+  end
+end
+
+function L.listUserPrograms(fsApi)
+  fsApi = fsOf(fsApi)
+  local out, seen = {}, {}
+  addChildren(fsApi, "/home", out, seen)
+  addChildren(fsApi, "/usr/bin", out, seen)
+  addChildren(fsApi, "/home/bin", out, seen)
+  table.sort(out, function(a, b)
+    if a.kind ~= b.kind then return a.kind == "dir" end
+    return a.path < b.path
+  end)
+  return out
+end
+
+function L.uninstRowText(entry)
+  if not entry then return "" end
+  local tag = (entry.kind == "dir") and "[папка]" or "[файл]"
+  return tag .. "  " .. tostring(entry.path) .. "  " .. L.formatSize(entry.size)
+end
+
+function L.uninstConfirmText(path)
+  return "Точно удалить " .. tostring(path) .. "?"
+end
+
+function L.removeUserProgram(path, fsApi)
+  fsApi = fsOf(fsApi)
+  path = L.normPath(path)
+  if L.isProtectedPath(path) then return false, "защищённый путь: " .. path end
+  if not fsApi.exists(path) then return false, "нет такого пути" end
+  local ok, err = fsApi.remove(path)
+  if fsApi.exists(path) then
+    return false, tostring(err or "filesystem.remove не удалил путь")
+  end
+  if ok == false then return false, tostring(err or "ошибка удаления") end
+  return true
 end
 
 return L

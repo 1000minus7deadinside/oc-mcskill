@@ -1,9 +1,71 @@
--- modules/settings.lua : назначение сетей МЭ, тревога энергии, модули
+-- modules/settings.lua : назначение сетей МЭ, тревога энергии, модули, удаление программ
 local L = require("ae_lib")
 
 local M = { id = "settings", title = "Настройки", order = 80 }
 
+local function refreshUninst(S)
+  S.uninstList = L.listUserPrograms(S.uninstFs)
+  S.uninstReady = true
+end
+
+local function askDelete(S, entry)
+  if not entry or not entry.path then return end
+  if L.isProtectedPath(entry.path) then
+    S.say("Этот путь защищён: " .. entry.path, "bad")
+    return
+  end
+  S.popup = {
+    title = "Удаление программы",
+    lines = { L.uninstConfirmText(entry.path) },
+    buttons = {
+      { id = "uninstYes", title = "Да, удалить" },
+      { id = "uninstNo", title = "Отмена" },
+    },
+    onButton = function(S2, id)
+      if id == "uninstNo" or id == "close" then
+        S2.popup = nil; S2.layoutDirty = true
+        S2.say("Удаление отменено", "info")
+        return
+      end
+      if id ~= "uninstYes" then return end
+      S2.popup = nil; S2.layoutDirty = true
+      local path = entry.path
+      if L.isProtectedPath(path) then
+        S2.say("Этот путь защищён: " .. path, "bad")
+        return
+      end
+      local ok, err = L.removeUserProgram(path, S2.uninstFs)
+      refreshUninst(S2)
+      if ok then S2.say("Удалено: " .. path, "ok")
+      else S2.say("Не удалось удалить " .. path .. ": " .. tostring(err), "bad") end
+    end,
+  }
+  S.layoutDirty = true
+end
+
+local function drawUninst(S, U)
+  local x0, y0, aw, ah = U.area()
+  local th = S.cfg.theme
+  U.line(S, x0, y0, aw, " Программы на ПК  ·  удаление лишнего", th.accent)
+  U.line(S, x0, y0 + 1, aw, " Системные файлы OpenOS и монитор МЭ защищены и в списке не показываются.", th.dim)
+  local x = x0
+  x = x + U.btn(S, x, y0 + 2, "Назад", false, { uninstBack = true }) + 1
+  U.btn(S, x, y0 + 2, "Обновить", false, { uninstRefresh = true })
+  if not S.uninstReady then refreshUninst(S) end
+  local list = S.uninstList or {}
+  local y = y0 + 4
+  if #list == 0 then
+    U.line(S, x0, y, aw, " Пользовательских программ в /home и /usr/bin нет.", th.dim)
+    return
+  end
+  local rows = L.virtRows(list, function(e)
+    return { text = " " .. L.uninstRowText(e), color = th.fg, data = e }
+  end)
+  U.drawList(S, y, math.max(1, ah - 4), rows, S.selRow)
+end
+
 function M.draw(S, U)
+  if S.uninstOpen then return drawUninst(S, U) end
   local x0, y0, aw, ah = U.area()
   local th = S.cfg.theme
   U.line(S, x0, y0, aw, " Настройки монитора", th.accent)
@@ -14,7 +76,7 @@ function M.draw(S, U)
   local list = L.listME()
   S._meList = list
   for i, m in ipairs(list) do
-    if y >= y0 + ah - 8 then break end
+    if y >= y0 + ah - 10 then break end
     local role = ""
     if S.cfg.me_address == m.addr then role = "  [основная]" end
     if S.cfg.fisher_address == m.addr then role = role .. "  [рыболовы]" end
@@ -34,6 +96,7 @@ function M.draw(S, U)
   U.btn(S, x0 + 28, y, S.cfg.alarm.enabled and "Тревога: ВКЛ" or "Тревога: выкл", S.cfg.alarm.enabled, { togAlarm = true })
   y = y + 2
   U.btn(S, x0, y, "Сбросить тему", false, { resetTheme = true })
+  U.btn(S, x0 + 18, y, "Удаление программ", false, { uninstOpen = true })
   y = y + 2
   U.line(S, x0, y, aw, " Модули в /home/ae/modules/ :", th.info); y = y + 1
   for _, m in ipairs(S.modules or {}) do
@@ -51,6 +114,17 @@ end
 
 function M.onTouch(S, x, y, h)
   if not h then return end
+  if S.uninstOpen then
+    if h.uninstBack then
+      S.uninstOpen = false; S.listScroll = 0; S.layoutDirty = true
+      return
+    end
+    if h.uninstRefresh then
+      refreshUninst(S); S.say("Список программ обновлён", "info"); return
+    end
+    if h.row and h.data then askDelete(S, h.data); return end
+    return
+  end
   if h.meaddr then S.mePick = h.meaddr; return end
   if h.setMain then
     if not S.mePick then S.say("Сначала коснись компонента", "warn"); return end
@@ -80,6 +154,23 @@ function M.onTouch(S, x, y, h)
     S.cfg.themeVersion = 2
     S.save(); S.layoutDirty = true
     S.say("Тема сброшена на фиолетово-белую v2", "ok")
+    return
+  end
+  if h.uninstOpen then
+    S.uninstOpen = true
+    S.listScroll = 0
+    S.layoutDirty = true
+    refreshUninst(S)
+    S.say("Выбери программу и подтверди удаление", "info")
+  end
+end
+
+function M.onKey(S, ch, code)
+  if S.uninstOpen and code == 1 then
+    S.uninstOpen = false
+    S.listScroll = 0
+    S.layoutDirty = true
+    return true
   end
 end
 
