@@ -359,5 +359,173 @@ check("search russian", #f == 1 and f[1].name:find("iron"))
 local f2 = L.filterList(list, "gold")
 check("search id", #f2 == 1)
 
+---------------------------------------------------------------- 8. slim items / raw не держим
+do
+  local huge = {}
+  for i = 1, 30 do
+    huge[i] = {
+      name = "mod:item" .. i, damage = 0, label = "Предмет " .. i, size = i,
+      isCraftable = (i % 2 == 0),
+      tag = { display = { Name = "NBT" }, extra = string.rep("x", 200) },
+    }
+  end
+  huge.n = 30
+  local methods = { getItemsInNetwork = true }
+  local proxy = {
+    getItemsInNetwork = function() return huge end,
+  }
+  local oldPre = package.preload["component"]
+  package.loaded["component"] = nil
+  package.preload["ae_lib"] = nil
+  package.preload["component"] = function()
+    return {
+      list = function(kind)
+        local done = false
+        return function()
+          if done then return nil end
+          done = true
+          if kind == "me_controller" then return "me-slim" end
+        end
+      end,
+      type = function() return "me_controller" end,
+      proxy = function() return proxy end,
+      methods = function() return methods end,
+      getPrimary = function() return nil end,
+    }
+  end
+  package.loaded.ae_lib = nil
+  local L2 = require("ae_lib")
+  local me = L2.newME()
+  check("slim ME created", me ~= nil)
+  local items = me and me:listItems(100)
+  check("slim list size", items and #items == 30, items and #items)
+  local rawKept = false
+  if items then
+    for _, it in ipairs(items) do
+      if it.raw ~= nil then rawKept = true end
+      if it.tag ~= nil then rawKept = true end
+    end
+  end
+  check("slim items have no raw/NBT", items ~= nil and not rawKept)
+  check("slim keeps name/label/size", items and items[1].name and items[1].label and items[1].size)
+  -- вернуть прежнюю заглушку component для остальных тестов не обязательно
+  package.preload["component"] = oldPre
+end
+
+---------------------------------------------------------------- 9. виртуализация списков
+do
+  local itemsMod = tryMod("items")
+  local craftMod = tryMod("craft")
+  local fluidsMod = tryMod("fluids")
+  local keepMod = tryMod("keep")
+  local big = {}
+  for i = 1, 2500 do
+    big[i] = { name = "minecraft:stone", damage = 0, label = "Камень " .. i, size = i, craft = false }
+  end
+  local fmtCalls = 0
+  local S2 = {
+    cfg = cfg, itemList = big, craftList = big, itemsReady = true, craftReady = true,
+    search = "", listScroll = 0, me = true,
+    fluidList = {},
+  }
+  for i = 1, 400 do S2.fluidList[i] = { name = "fluid" .. i, label = "Жидкость " .. i, amount = i } end
+  cfg.hud = cfg.hud or { pins = {} }
+  S2.cfg = cfg
+  local Ufake = {
+    area = function() return 1, 3, 80, 22 end,
+    line = function() end,
+    drawSearch = function(_, y) return y + 1 end,
+    btn = function() return 8 end,
+    drawList = function(_, y, h, rows)
+      if rows and rows.at then
+        local n = math.min(h, rows.n or 0)
+        for i = 1, n do rows.at(i + (S2.listScroll or 0)); fmtCalls = fmtCalls + 1 end
+      else
+        fmtCalls = fmtCalls + #(rows or {})
+      end
+    end,
+  }
+  fmtCalls = 0
+  itemsMod.draw(S2, Ufake)
+  check("items formats only visible rows", fmtCalls > 0 and fmtCalls <= 22, fmtCalls)
+  fmtCalls = 0
+  craftMod.draw(S2, Ufake)
+  check("craft formats only visible rows", fmtCalls > 0 and fmtCalls <= 22, fmtCalls)
+  fmtCalls = 0
+  fluidsMod.draw(S2, Ufake)
+  check("fluids formats only visible rows", fmtCalls > 0 and fmtCalls <= 22, fmtCalls)
+  S2.keepBrowse = true
+  S2.cfg.items = {}
+  fmtCalls = 0
+  keepMod.draw(S2, Ufake)
+  check("keep formats only visible rows", fmtCalls > 0 and fmtCalls <= 22, fmtCalls)
+  local src = L.filterList(big, "")
+  check("filter does not format rows", src[1].label ~= nil)
+end
+
+---------------------------------------------------------------- 10. тема v1 -> v2
+do
+  local old = { theme = { bg = 0x000000, fg = 0xFFFFFF, dim = 0x999999 }, themeVersion = nil }
+  L.migrateTheme(old)
+  check("v1 black theme migrates to purple", old.theme.bg == 0x1A0A2E, string.format("%X", old.theme.bg or 0))
+  check("themeVersion set to 2", old.themeVersion == 2)
+  local custom = { theme = { bg = 0x112233, fg = 0xFFFFFF }, themeVersion = nil }
+  L.migrateTheme(custom)
+  check("custom non-black bg kept", custom.theme.bg == 0x112233)
+  check("custom theme gets v2 keys", custom.theme.home_bg ~= nil)
+end
+
+---------------------------------------------------------------- 11. клик: задержка и уступка
+do
+  local sleeps = {}
+  local api2 = {
+    shouldStop = function() return false end,
+    sleep = function(t) sleeps[#sleeps + 1] = t; return true end,
+    setState = function() end,
+  }
+  click.start(api2, { dir = "forward", interval = 0 })
+  check("click interval 0 stored", click.interval == 0, click.interval)
+  click.tick(api2, {})
+  check("click delay 0 still yields", #sleeps >= 1 and sleeps[#sleeps] == 0, sleeps[#sleeps])
+  click.start(api2, { delay = 0.05 })
+  check("click delay alias 0.05", click.interval == 0.05, click.interval)
+  click.start(api2, { interval = 10 })
+  check("click slow interval 10", click.interval == 10, click.interval)
+  sleeps = {}
+  hit.start(api2, { dir = "up", mode = "single", interval = 0 })
+  hit.tick(api2, {})
+  check("hit delay 0 still yields", #sleeps >= 1 and sleeps[#sleeps] == 0, sleeps[#sleeps])
+  hit.start(api2, { mode = "hold", delay = 0.05 })
+  check("hit hold uses delay", hit.interval == 0.05, hit.interval)
+  local robotsMod = tryMod("robots")
+  check("robots presets exist", robotsMod.PRESETS and #robotsMod.PRESETS >= 5)
+  check("robots flood preset 0.05", robotsMod.PRESETS[1].delay == 0.05)
+end
+
+---------------------------------------------------------------- 12. UI cache + startup probes
+do
+  local lua = arg[-1] or "lua"
+  local function slurp(p)
+    local f = io.open(p, "r"); if not f then return "" end
+    local s = f:read("*a"); f:close(); return s
+  end
+  os.remove("/tmp/ae2_ui_probe.txt")
+  local rc1 = os.execute(string.format("%q %q %q", lua, ROOT .. "/tests/ui_probe.lua", ROOT))
+  local ui = slurp("/tmp/ae2_ui_probe.txt")
+  check("ui probe exit 0", rc1 == true or rc1 == 0, tostring(rc1))
+  check("home cards visible first draw", ui:find("cardsOk=true", 1, true) ~= nil, ui)
+  check("home cards stay after redraws", ui:find("cardsAfter=true", 1, true) ~= nil, ui)
+  check("idle home redraw 0 GPU calls", ui:find("idle=0", 1, true) ~= nil, ui)
+
+  os.remove("/tmp/ae2_startup_probe.txt")
+  local rc2 = os.execute(string.format("%q %q %q", lua, ROOT .. "/tests/startup_probe.lua", ROOT))
+  local st = slurp("/tmp/ae2_startup_probe.txt")
+  check("startup probe ran", st:find("ok=true", 1, true) ~= nil, st)
+  check("startup draws before ME dump", (tonumber(st:match("gpu=(%d+)")) or 0) > 0, st)
+  check("home does not call getItemsInNetwork()", st:find("fullItems=0", 1, true) ~= nil, st)
+  check("home does not call getCraftables()", st:find("fullCraft=0", 1, true) ~= nil, st)
+  check("startup probe exit 0", rc2 == true or rc2 == 0, tostring(rc2) .. " " .. st)
+end
+
 print(string.format("=== Итог: %d OK, %d FAIL ===", passed, failed))
 if failed > 0 then os.exit(1) end

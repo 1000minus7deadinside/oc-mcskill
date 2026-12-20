@@ -7,20 +7,22 @@ local function asItem(f)
   return { name = f.name, label = f.label or f.name, fluid = true, size = f.amount or 0 }
 end
 
-local function rowsOf(S)
+local function srcOf(S)
   local src = {}
   for _, f in ipairs(S.fluidList or {}) do src[#src + 1] = asItem(f) end
-  local list = L.filterList(src, S.search)
-  local rows = {}
-  for _, it in ipairs(list) do
+  return L.filterList(src, S.search)
+end
+
+local function rowsOf(S)
+  local th = S.cfg.theme
+  return L.virtRows(srcOf(S), function(it)
     local pin = L.findPin(S.cfg.hud.pins, it)
-    rows[#rows + 1] = {
+    return {
       text = (pin and "● " or "  ") .. (it.label or it.name) .. "  " .. L.num(it.size, S.cfg.fmt) .. " mB",
-      color = pin and S.cfg.theme.accent or S.cfg.theme.fg,
+      color = pin and th.accent or th.fg,
       data = it,
     }
-  end
-  return rows
+  end)
 end
 
 function M.draw(S, U)
@@ -32,14 +34,13 @@ function M.draw(S, U)
     return
   end
   local rows = rowsOf(S)
-  if #rows == 0 then U.line(S, x0, y, aw, "Ничего не найдено", S.cfg.theme.dim); return end
+  if rows.n == 0 then U.line(S, x0, y, aw, "Ничего не найдено", S.cfg.theme.dim); return end
   U.drawList(S, y, math.max(1, ah - 2), rows, S.selRow)
 end
 
 function M.onTouch(S, x, y, h)
   if h and h.row then
-    local rows = rowsOf(S)
-    local it = rows[h.row] and rows[h.row].data
+    local it = srcOf(S)[h.row]
     if not it then return end
     local pinned = L.findPin(S.cfg.hud.pins, it) ~= nil
     S.popup = {
@@ -61,4 +62,5 @@ function M.onTouch(S, x, y, h)
   end
 end
 
+M.rowsOf = rowsOf
 return M

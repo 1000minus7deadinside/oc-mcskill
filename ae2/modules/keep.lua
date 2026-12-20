@@ -12,27 +12,31 @@ local function currentCount(S, it)
   return nil
 end
 
-local function ruleRows(S)
-  local rows = {}
+local function ruleSrc(S)
+  local src = {}
   for i, it in ipairs(S.cfg.items) do
-    if (it.keep or 0) > 0 then
-      local n = currentCount(S, it)
-      local low = n and n < it.keep
-      rows[#rows + 1] = {
-        text = "  " .. (it.label or it.name) .. "  сейчас " .. (n and L.num(n, S.cfg.fmt) or "?") ..
-               "  цель " .. L.num(it.keep, S.cfg.fmt) ..
-               ((it.batch or 0) > 0 and ("  пачка " .. L.num(it.batch, S.cfg.fmt)) or ""),
-        color = low and S.cfg.theme.warn or S.cfg.theme.ok,
-        data = { rule = i, it = it },
-      }
-    end
+    if (it.keep or 0) > 0 then src[#src + 1] = { rule = i, it = it } end
   end
-  return rows
+  return src
 end
 
-local function pickRows(S)
-  local src = {}
-  local seen = {}
+local function ruleRows(S)
+  return L.virtRows(ruleSrc(S), function(d)
+    local it = d.it
+    local n = currentCount(S, it)
+    local low = n and n < it.keep
+    return {
+      text = "  " .. (it.label or it.name) .. "  сейчас " .. (n and L.num(n, S.cfg.fmt) or "?") ..
+             "  цель " .. L.num(it.keep, S.cfg.fmt) ..
+             ((it.batch or 0) > 0 and ("  пачка " .. L.num(it.batch, S.cfg.fmt)) or ""),
+      color = low and S.cfg.theme.warn or S.cfg.theme.ok,
+      data = d,
+    }
+  end)
+end
+
+local function pickSrc(S)
+  local src, seen = {}, {}
   for _, it in ipairs(S.craftList or {}) do
     seen[L.key(it.name, it.damage)] = true
     src[#src + 1] = it
@@ -41,12 +45,13 @@ local function pickRows(S)
     local k = L.key(it.name, it.damage)
     if not seen[k] then src[#src + 1] = it end
   end
-  local list = L.filterList(src, S.search)
-  local rows = {}
-  for _, it in ipairs(list) do
-    rows[#rows + 1] = { text = "  " .. (it.label or it.name) .. "  [" .. L.idStr(it) .. "]", data = { pick = it } }
-  end
-  return rows
+  return L.filterList(src, S.search)
+end
+
+local function pickRows(S)
+  return L.virtRows(pickSrc(S), function(it)
+    return { text = "  " .. (it.label or it.name) .. "  [" .. L.idStr(it) .. "]", data = { pick = it } }
+  end)
 end
 
 local function drawDialog(S, U)
@@ -80,10 +85,14 @@ function M.draw(S, U)
   U.btn(S, x, y0 + 1, S.cfg.auto.enabled and "Выключить авто" or "Включить авто", S.cfg.auto.enabled, { keepAuto = true })
   if S.keepBrowse then
     local y = U.drawSearch(S, y0 + 2, "предмет для правила")
-    U.drawList(S, y, math.max(1, ah - 3), pickRows(S), S.selRow)
+    if not S.itemsReady then
+      U.line(S, x0, y, aw, S.itemsErr or "Читаю склад МЭ…", S.cfg.theme.dim)
+    else
+      U.drawList(S, y, math.max(1, ah - 3), pickRows(S), S.selRow)
+    end
   else
     local rows = ruleRows(S)
-    if #rows == 0 then U.line(S, x0, y0 + 3, aw, "Правил нет. Нажми «Выбрать предмет».", S.cfg.theme.dim)
+    if rows.n == 0 then U.line(S, x0, y0 + 3, aw, "Правил нет. Нажми «Выбрать предмет».", S.cfg.theme.dim)
     else U.drawList(S, y0 + 3, math.max(1, ah - 3), rows, S.selRow) end
   end
 end
@@ -124,12 +133,10 @@ function M.onTouch(S, x, y, h)
   end
   if h.row then
     if S.keepBrowse then
-      local rows = pickRows(S)
-      local d = rows[h.row] and rows[h.row].data
-      if d and d.pick then S.keepPick = d.pick; S.keepAmt = 1000; S.keepBatch = 0; S.layoutDirty = true end
+      local it = pickSrc(S)[h.row]
+      if it then S.keepPick = it; S.keepAmt = 1000; S.keepBatch = 0; S.layoutDirty = true end
     else
-      local rows = ruleRows(S)
-      local d = rows[h.row] and rows[h.row].data
+      local d = ruleSrc(S)[h.row]
       if d and d.it then
         S.popup = {
           title = d.it.label or d.it.name,
@@ -156,4 +163,6 @@ function M.tick(S, now)
   -- ядро само опрашивает cfg.items и запускает автокрафт
 end
 
+M.rowsOf = pickRows
+M.ruleRows = ruleRows
 return M

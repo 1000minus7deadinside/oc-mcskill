@@ -23,6 +23,7 @@ local ONESHOT = #args > 0
 
 ---------------------------------------------------------------- состояние
 local cfg, cfgErr = L.loadConf()
+local confUser = L.loadTable(L.CONF)
 local function ensureHud()
   local hd = H.defaults()
   if type(cfg.hud) == "table" then for k, v in pairs(cfg.hud) do hd[k] = v end end
@@ -46,11 +47,16 @@ if type(cfg.robots) ~= "table" then cfg.robots = { enabled = true, port = 4720, 
 if type(cfg.items) ~= "table" then cfg.items = {} end
 if cfg.fmt == nil or ((cfg.version or 1) < 2 and cfg.fmt == "space") then cfg.fmt = "dot" end
 cfg.version = 2
+if (tonumber(cfg.themeVersion) or 0) < 2 then L.migrateTheme(cfg) end
+if confUser and (tonumber(confUser.themeVersion) or 0) < 2 then
+  pcall(L.saveConf, cfg)
+end
 if cfg.alarm.power_enabled == nil then cfg.alarm.power_enabled = true end
 
 local S = {
   cfg = cfg, data = {}, cpus = nil, cpuInfo = {}, jobs = {}, problems = {}, power = nil,
   fluids = nil, fluidList = nil, itemList = {}, craftList = {}, scan = nil,
+  itemsReady = false, craftReady = false, itemsErr = nil, craftErr = nil,
   page = "home", search = "", focus = nil, input = "", hist = {}, histPos = 0,
   msg = "", t0 = computer.uptime(), layoutDirty = true, running = true, queue = {}, nextJob = 1,
   next = { poll = 0, power = 0, fluid = 0, scan = 0, hud = 0, books = 0, robots = 0, items = 0, craftables = 0 },
@@ -294,26 +300,48 @@ local function refreshPins(now)
     end
   end
 end
+local function pageNeedsItems(page)
+  return page == "items" or page == "keep" or page == "craft"
+end
+local function pageNeedsCraftables(page)
+  return page == "craft"
+end
+function S.needListsForPage(page)
+  page = page or S.page
+  if pageNeedsItems(page) then S.next.items = 0 end
+  if pageNeedsCraftables(page) then S.next.craftables = 0 end
+end
 function S.refreshLists(now)
   if not S.me then return end
-  if now >= (S.next.items or 0) then
+  local page = S.page or "home"
+  if pageNeedsItems(page) and now >= (S.next.items or 0) then
     local list, ntypes = S.me:listItems(cfg.scan_max_types)
     if list then
-      -- не держим raw у всех предметов — только нужное для списка; raw нужен книгам на второй сети
-      local slim = {}
-      for i, it in ipairs(list) do
-        slim[i] = { name = it.name, damage = it.damage, label = it.label, size = it.size, craft = it.craft }
-      end
-      S.itemList, S.itemTypes = slim, ntypes
+      S.itemList, S.itemTypes = list, ntypes
+      S.itemSizes = L.sizeIndex(list)
+      S.itemsReady, S.itemsErr = true, nil
       S.meResponding = true
     else
+      S.itemsErr = ntypes
       S.meResponding = S.me:responding()
+      if ntypes and tostring(ntypes):find("ОЗУ", 1, true) then
+        S.say(tostring(ntypes), "warn")
+        L.log(cfg, "fail", tostring(ntypes))
+      end
     end
     S.next.items = now + math.max(8, cfg.scan_interval or 20)
   end
-  if now >= (S.next.craftables or 0) then
-    local list = S.me:listCraftables(2000)
-    if list then S.craftList = list end
+  if pageNeedsCraftables(page) and now >= (S.next.craftables or 0) then
+    local list, err = S.me:listCraftables(2000)
+    if list then
+      S.craftList, S.craftReady, S.craftErr = list, true, nil
+    else
+      S.craftErr = err
+      if err and tostring(err):find("ОЗУ", 1, true) then
+        S.say(tostring(err), "warn")
+        L.log(cfg, "fail", tostring(err))
+      end
+    end
     S.next.craftables = now + math.max(15, (cfg.scan_interval or 20) + 5)
   end
 end
@@ -391,9 +419,11 @@ local function pollBooks(now)
     S.bookDiag = { err = S.fisherErr or "нет МЭ рыболовов" }
     return
   end
-  local list, ntypes = S.fisher:listItems(cfg.scan_max_types)
-  if not list then S.bookDiag = { err = tostring(ntypes) }; return end
-  local books, diag = Books.scanItems(list)
+  local books, diag = {}, { hidden = 0, withNbt = 0, total = 0 }
+  local ntypes, err = S.fisher:foreachItem(cfg.scan_max_types, function(s)
+    Books.ingestStack(s, books, diag)
+  end)
+  if not ntypes then S.bookDiag = { err = tostring(err) }; return end
   S.booksAll, S.bookDiag = books, diag
   local matched = Books.filterBooks(books, cfg.books)
   S.books = matched
@@ -469,6 +499,7 @@ end
 local function step(now)
   if #S.queue == 0 then
     if now < S.next.poll then
+      S.refreshLists(now)
       pollBooks(now)
       return false
     end
@@ -514,6 +545,9 @@ local function exec(line, reply)
     if not connectME() then S.say("МЭ не найдена", "bad"); return end
     local it = L.parseId(a[1] or "")
     if not it then
+      if not S.craftList or #S.craftList == 0 then
+        S.craftList = S.me:listCraftables(2000) or {}
+      end
       for _, x in ipairs(S.craftList or {}) do if L.lower(x.label) == L.lower(a[1] or "") then it = x; break end end
     end
     if not it then S.say("не понял предмет", "bad"); return end
@@ -650,6 +684,7 @@ L.syncClock()
 robotModem()
 L.log(cfg, "info", "Монитор МЭ v" .. L.VERSION .. " запущен")
 S.say("Монитор МЭ v" .. L.VERSION .. ". Меню сверху, Esc — назад, quit — выход", "info")
+U.draw(S) -- сначала меню, потом любые обращения к МЭ
 local okRun, runErr = xpcall(mainLoop, function(m) return tostring(m) .. (debug and debug.traceback and ("\n" .. debug.traceback()) or "") end)
 cleanup()
 L.log(cfg, "info", "Монитор остановлен" .. (okRun and "" or (": " .. tostring(runErr):match("^[^\n]*"))))

@@ -4,6 +4,7 @@
 -- Установщик и обновление модулей /home/ae/ae_conf.lua никогда не трогают.
 return {
   version = 2,
+  themeVersion = 2,
   me_address = nil,          -- основная МЭ (nil = найти автоматически)
   fisher_address = nil,      -- МЭ рыболовов (вторая сеть), nil = не подключена
   screen = nil,
@@ -49,6 +50,7 @@ return {
     port = 4720,
     strength = 400,
     timeout = 20,
+    click_interval = 0.5,    -- задержка клика/удара по умолчанию, сек (0 = флуд)
   },
   hud = {
     enabled = true,

@@ -33,6 +33,8 @@ function M.draw(S, U)
         S.cfg.alarm.power_enabled ~= false, { togPower = true })
   U.btn(S, x0 + 28, y, S.cfg.alarm.enabled and "Тревога: ВКЛ" or "Тревога: выкл", S.cfg.alarm.enabled, { togAlarm = true })
   y = y + 2
+  U.btn(S, x0, y, "Сбросить тему", false, { resetTheme = true })
+  y = y + 2
   U.line(S, x0, y, aw, " Модули в /home/ae/modules/ :", th.info); y = y + 1
   for _, m in ipairs(S.modules or {}) do
     if y >= y0 + ah then break end
@@ -71,6 +73,13 @@ function M.onTouch(S, x, y, h)
   if h.togAlarm then
     S.cfg.alarm.enabled = not S.cfg.alarm.enabled; S.save()
     S.say("Тревога " .. (S.cfg.alarm.enabled and "включена" or "выключена"), "ok")
+    return
+  end
+  if h.resetTheme then
+    S.cfg.theme = L.themeV2()
+    S.cfg.themeVersion = 2
+    S.save(); S.layoutDirty = true
+    S.say("Тема сброшена на фиолетово-белую v2", "ok")
   end
 end
 
