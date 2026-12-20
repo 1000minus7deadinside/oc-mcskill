@@ -6,7 +6,7 @@ local unicode = require("unicode")
 local fs = require("filesystem")
 
 local L = {}
-L.VERSION = "1.0"
+L.VERSION = "2.0"
 L.DIR = "/home/ae/"
 L.CONF = L.DIR .. "ae_conf.lua"
 
@@ -27,6 +27,7 @@ function L.rfit(s, w)                      -- выровнять вправо
 end
 function L.num(n, mode)
   n = tonumber(n) or 0
+  mode = mode or "dot"
   local neg = n < 0; if neg then n = -n end
   local s
   if mode == "short" then
@@ -36,9 +37,15 @@ function L.num(n, mode)
     else s = string.format("%d", math.floor(n)) end
   else
     s = string.format("%.0f", math.floor(n))
-    if mode ~= "plain" then
+    if mode == "plain" then
+      -- без разделителей
+    elseif mode == "space" then
       s = (s:reverse():gsub("(%d%d%d)", "%1 ")):reverse()
       s = (s:gsub("^ ", ""))
+    else
+      -- "dot" и любое неизвестное значение: 1.000, 10.000, 1.250.000
+      s = (s:reverse():gsub("(%d%d%d)", "%1.")):reverse()
+      s = (s:gsub("^%.", ""))
     end
   end
   return (neg and "-" or "") .. s
@@ -149,7 +156,7 @@ function L.deepcopy(t)
   if type(t) ~= "table" then return t end
   local r = {}; for k, v in pairs(t) do r[k] = L.deepcopy(v) end; return r
 end
-local MERGE = { alarm = true, auto = true, log = true, theme = true }  -- hud сливается в ae.lua (ensureHud)
+local MERGE = { alarm = true, auto = true, log = true, theme = true, books = true, robots = true, hud = true }
 function L.loadConf()
   local def = dofile(L.DIR .. "ae_cfg.lua")
   local user, err = L.loadTable(L.CONF)
@@ -214,6 +221,19 @@ function L.findME(addr)
     for a in component.list(kind, true) do return a, kind end
   end
   return nil
+end
+function L.listME()
+  local out, seen = {}, {}
+  for _, kind in ipairs(L.ME_TYPES) do
+    for a in component.list(kind, true) do
+      if not seen[a] then
+        seen[a] = true
+        out[#out + 1] = { addr = a, kind = kind }
+      end
+    end
+  end
+  table.sort(out, function(a, b) return a.addr < b.addr end)
+  return out
 end
 function L.newME(addr)
   local a, kind = L.findME(addr)
@@ -282,14 +302,96 @@ function ME:cpus()
   return out
 end
 function ME:power()
-  local p = {}
+  local p = { raw = {} }
   local map = { stored = "getStoredPower", max = "getMaxStoredPower", use = "getAvgPowerUsage",
                 inj = "getAvgPowerInjection", idle = "getIdlePowerUsage" }
   for k, m in pairs(map) do
-    if self.m[m] then local ok, v = self:pcall(m); if ok then p[k] = tonumber(v) end end
+    if self.m[m] then
+      local ok, v = self:pcall(m)
+      if ok then
+        p.raw[k] = v
+        p[k] = tonumber(v)
+      else
+        p.raw[k] = v
+      end
+    else
+      p.raw[k] = "нет метода"
+    end
   end
-  if self.m.isNetworkPowered then local ok, v = self:pcall("isNetworkPowered"); if ok then p.online = v end end
+  if self.m.isNetworkPowered then
+    local ok, v = self:pcall("isNetworkPowered")
+    if ok then
+      p.raw.online = v
+      if v == true or v == 1 then p.online = true
+      elseif v == false or v == 0 then p.online = false
+      else p.online = nil end
+    else
+      p.raw.online = v
+    end
+  else
+    p.raw.online = "нет метода"
+  end
   return p
+end
+function ME:responding()
+  local ok, list = self:pcall("getItemsInNetwork", { name = "minecraft:stone", damage = 0 })
+  return ok and type(list) == "table"
+end
+-- полный список предметов (ограниченный по типам, чтобы не съесть ОЗУ)
+function ME:listItems(maxTypes)
+  maxTypes = maxTypes or 4000
+  local ok, list = self:pcall("getItemsInNetwork")
+  if not ok then return nil, list end
+  local n = len(list)
+  local out, total = {}, 0
+  local cap = math.min(n, maxTypes)
+  for i = 1, cap do
+    local s = list[i]
+    if type(s) == "table" and s.name then
+      local sz = tonumber(s.size) or 0
+      total = total + sz
+      out[#out + 1] = {
+        name = s.name, damage = s.damage, label = s.label or s.name, size = sz,
+        craft = s.isCraftable == true, raw = s,
+      }
+    end
+    if i % 400 == 0 then os.sleep(0) end
+  end
+  list = nil
+  table.sort(out, function(a, b)
+    local la, lb = L.lower(a.label or a.name), L.lower(b.label or b.name)
+    if la ~= lb then return la < lb end
+    return (a.damage or 0) < (b.damage or 0)
+  end)
+  return out, n, total
+end
+function ME:listCraftables(maxN)
+  maxN = maxN or 2000
+  local ok, list = self:pcall("getCraftables")
+  if not ok then return nil, list end
+  local n = len(list)
+  local out = {}
+  for i = 1, math.min(n, maxN) do
+    local cr = list[i]
+    local stack
+    if type(cr) == "table" then
+      local gs = rawget(cr, "getItemStack") or cr.getItemStack
+      if gs then
+        local ok2, st = pcall(gs)
+        if ok2 then stack = st end
+      end
+    end
+    if type(stack) == "table" and stack.name then
+      out[#out + 1] = {
+        name = stack.name, damage = stack.damage, label = stack.label or stack.name,
+        size = tonumber(stack.size) or 0, craft = true,
+      }
+    end
+    if i % 200 == 0 then os.sleep(0) end
+  end
+  list = nil
+  table.sort(out, function(a, b) return L.lower(a.label or a.name) < L.lower(b.label or b.name) end)
+  return out, n
 end
 function ME:fluids()
   local ok, t = self:pcall("getFluidsInNetwork")
@@ -426,10 +528,10 @@ function L.diagnose(ctx, d)
   local R, cfg, me = {}, ctx.cfg, ctx.me
   local fmt = cfg.fmt
   local p = ctx.power or {}
-  if p.online == false then R[#R + 1] = "МЭ-сеть без питания (isNetworkPowered=false)" end
-  if p.max and p.max > 0 and p.stored and p.stored / p.max < 0.01 and (p.inj or 0) < (p.use or 0) then
-    R[#R + 1] = "Энергия сети почти 0: подача " .. L.num(p.inj or 0, "short") .. " < расход " .. L.num(p.use or 0, "short") .. " AE/т"
-  end
+  local responding = ctx.meResponding
+  if responding == nil and me and me.responding then responding = me:responding() end
+  local ev = L.powerEval(p, { responding = responding, alarm = cfg.alarm })
+  if ev.alarm then R[#R + 1] = ev.alarm end
   if d.calc then
     local free = 0
     for _, c in ipairs(ctx.cpus or {}) do if not c.busy then free = free + 1 end end
@@ -486,6 +588,149 @@ function L.diagnose(ctx, d)
     R[#R + 1] = "Нет прогресса. Проверь: работают ли машины с шаблонами, есть ли у них энергия, не забиты ли МЭ-интерфейсы"
   end
   return R
+end
+
+---------------------------------------------------------------- энергия: без ложной тревоги
+-- McSkill AE2 / me_interface часто отдаёт stored/max = 0, nil или false при живой сети.
+-- Тревогу поднимаем только если методы реально поддерживаются (max > 0) и запас ниже порога,
+-- либо сеть не отвечает и isNetworkPowered явно false. Сырые значения всегда можно показать.
+function L.powerEval(p, o)
+  o = o or {}
+  p = p or {}
+  local alarmCfg = o.alarm or {}
+  local responding = o.responding == true
+  local stored, maxv = tonumber(p.stored), tonumber(p.max)
+  local online = p.online
+  local supported = maxv ~= nil and maxv > 0 and stored ~= nil
+  local pct = supported and (stored / maxv * 100) or nil
+  local info = {
+    stored = stored, max = maxv, online = online, supported = supported, pct = pct,
+    responding = responding, raw = p.raw or {},
+    use = tonumber(p.use), inj = tonumber(p.inj), idle = tonumber(p.idle),
+  }
+  local enabled = alarmCfg.power_enabled
+  if enabled == nil then enabled = true end
+  if enabled == false then
+    info.status = "alarm_off"
+    return info
+  end
+  if responding then
+    if supported and pct < (tonumber(alarmCfg.power_pct) or 5) then
+      info.alarm = "Мало энергии в МЭ: " .. math.floor(pct) .. "%"
+      info.status = "low"
+    else
+      info.status = supported and "ok" or "unsupported"
+    end
+    return info
+  end
+  if online == false then
+    info.alarm = "МЭ-сеть без питания"
+    info.status = "offline"
+    return info
+  end
+  if supported and pct < (tonumber(alarmCfg.power_pct) or 5) then
+    info.alarm = "Мало энергии в МЭ: " .. math.floor(pct) .. "%"
+    info.status = "low"
+    return info
+  end
+  info.status = supported and "ok" or "unknown"
+  return info
+end
+
+function L.powerLines(p, fmt)
+  p = p or {}
+  local raw = p.raw or {}
+  local function rv(k, v)
+    if v == nil then return tostring(raw[k] ~= nil and raw[k] or "nil") end
+    return L.num(v, fmt or "dot")
+  end
+  return {
+    "Запас: " .. rv("stored", p.stored) .. " / " .. rv("max", p.max) .. " AE",
+    "Расход: " .. rv("use", p.use) .. " AE/т, подача: " .. rv("inj", p.inj) .. " AE/т",
+    "isNetworkPowered: " .. tostring(raw.online ~= nil and raw.online or p.online),
+    "сырые: stored=" .. tostring(raw.stored) .. " max=" .. tostring(raw.max) ..
+      " online=" .. tostring(raw.online),
+  }
+end
+
+---------------------------------------------------------------- фильтр списка
+function L.matchQuery(it, q)
+  if not q or q == "" then return true end
+  q = L.lower(q)
+  local lb = L.lower(it.label or "")
+  local nm = tostring(it.name or ""):lower()
+  if lb:find(q, 1, true) or nm:find(q, 1, true) then return true end
+  if it.damage ~= nil and tostring(it.damage):find(q, 1, true) then return true end
+  return false
+end
+
+function L.filterList(list, q)
+  if not q or q == "" then return list or {} end
+  local out = {}
+  for _, it in ipairs(list or {}) do
+    if L.matchQuery(it, q) then out[#out + 1] = it end
+  end
+  return out
+end
+
+---------------------------------------------------------------- закрепления HUD
+function L.pinKey(it)
+  if it.fluid then return "fluid:" .. tostring(it.name) end
+  return L.key(it.name, it.damage)
+end
+function L.findPin(pins, it)
+  pins = pins or {}
+  local k = L.pinKey(it)
+  for i, p in ipairs(pins) do
+    if L.pinKey(p) == k then return i, p end
+  end
+end
+function L.togglePin(pins, it)
+  pins = pins or {}
+  local i = L.findPin(pins, it)
+  if i then table.remove(pins, i); return false, pins end
+  pins[#pins + 1] = {
+    name = it.name, damage = it.damage, label = it.label or it.name,
+    fluid = it.fluid and true or nil,
+  }
+  return true, pins
+end
+
+---------------------------------------------------------------- модули
+function L.modDir() return L.DIR .. "modules/" end
+function L.listModuleFiles()
+  local dir = L.modDir()
+  local out = {}
+  if not fs.exists(dir) then return out end
+  for name in fs.list(dir) do
+    if name:sub(-4) == ".lua" then out[#out + 1] = name:sub(1, -5) end
+  end
+  table.sort(out)
+  return out
+end
+function L.loadModule(name)
+  local path = L.modDir() .. name .. ".lua"
+  if not fs.exists(path) then return nil, "нет файла " .. path end
+  local fn, err = loadfile(path)
+  if not fn then return nil, err end
+  local ok, mod = pcall(fn)
+  if not ok then return nil, tostring(mod) end
+  if type(mod) ~= "table" or not mod.id then return nil, "модуль должен вернуть таблицу с полем id" end
+  return mod
+end
+function L.loadModules()
+  local mods, errs = {}, {}
+  for _, name in ipairs(L.listModuleFiles()) do
+    local mod, err = L.loadModule(name)
+    if mod then mods[#mods + 1] = mod
+    else errs[#errs + 1] = name .. ": " .. tostring(err) end
+  end
+  table.sort(mods, function(a, b)
+    local oa, ob = tonumber(a.order) or 100, tonumber(b.order) or 100
+    if oa ~= ob then return oa < ob end
+    return tostring(a.id) < tostring(b.id)
+  end)
+  return mods, errs
 end
 
 return L

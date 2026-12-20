@@ -1,12 +1,20 @@
 > **Актуальная установка.** Репозиторий: https://github.com/1000minus7deadinside/oc-mcskill
 >
+> Монитор v2: русское меню (Предметы, Жидкости, Крафт, Поддержание, Статус, Книги, Роботы), числа `1.000`, модули в `/home/ae/modules/`. Подробности — [ae2/README.md](../README.md).
+>
 > В игре на стационарном ПК (нужна интернет-карта):
 >
 > ```
 > wget -f https://raw.githubusercontent.com/1000minus7deadinside/oc-mcskill/main/install_ae2.lua /tmp/i.lua && /tmp/i.lua
 > ```
 >
-> Установщик сам скачает файлы в `/home/ae/` и не тронет пользовательский `ae_conf.lua`. Дальше: `ae_test`, затем `ae`. **Обновление** — та же команда `wget …` (настройки в `ae_conf.lua` сохранятся). Очки OpenPeripheral (HUD, необязательно) — раздел 14.
+> На роботе:
+>
+> ```
+> wget -f https://raw.githubusercontent.com/1000minus7deadinside/oc-mcskill/main/install_robot.lua /tmp/i.lua && /tmp/i.lua
+> ```
+>
+> Установщик сам скачает файлы в `/home/ae/` и не тронет пользовательский `ae_conf.lua`. Дальше: `ae_test`, затем `ae`. **Обновление** — та же команда `wget …` (настройки в `ae_conf.lua` сохранятся). Отдельный модуль: `ae_mod update <имя>`.
 
 # Монитор МЭ-сети на OpenComputers — полное руководство
 

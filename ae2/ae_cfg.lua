@@ -1,56 +1,69 @@
 -- ae_cfg.lua : НАСТРОЙКИ ПО УМОЛЧАНИЮ монитора МЭ-сети (AE2) для OpenComputers.
--- Этот файл не меняется программой. Всё, что ты меняешь командами или касаниями,
+-- Этот файл не меняется программой. Всё, что ты меняешь касаниями или командами,
 -- сохраняется в /home/ae/ae_conf.lua и перекрывает значения отсюда.
--- Сбросить всё к этим значениям: команда  reset yes  (в программе).
+-- Установщик и обновление модулей /home/ae/ae_conf.lua никогда не трогают.
 return {
-  version = 1,
-  me_address = nil,      -- адрес компонента me_controller / me_interface (nil = найти автоматически)
-  screen = nil,          -- адрес экрана для монитора (nil = основной экран)
-  res = { 0, 0 },        -- разрешение экрана (0 0 = максимум для видеокарты/экрана)
-  interval = 5,          -- раз в сколько секунд опрашивать счётчики, процессоры крафта, свои заказы
+  version = 2,
+  me_address = nil,          -- основная МЭ (nil = найти автоматически)
+  fisher_address = nil,      -- МЭ рыболовов (вторая сеть), nil = не подключена
+  screen = nil,
+  res = { 0, 0 },
+  interval = 5,
   chunk = 4,
-  count_mode = "filter", -- filter = отдельный запрос на каждый счётчик; scan = один полный проход сети на все
-                         -- (scan выгоднее серверу при 10+ счётчиках на сети до ~3000 типов, но ест ОЗУ ПК)             -- сколько счётчиков опрашивать за один шаг цикла (меньше = отзывчивее экран)
-  power_interval = 10,   -- раз в сколько секунд читать энергию
-  fluid_interval = 30,   -- раз в сколько секунд читать жидкости (0 = выкл.)
-  scan_interval = 0,     -- полный скан сети (склад, топ) в секундах; 0 = только командой scan
-  scan_max_types = 4000, -- если типов предметов больше, полный скан не сохраняет список (экономия ОЗУ)
-  stuck_sec = 120,       -- сколько секунд без прогресса считать крафт зависшим
-  calc_sec = 30,         -- сколько секунд AE может «считать» заказ, потом предупреждение
-  cpu_long_min = 30,     -- процессор занят дольше N минут — предупредить (если подробностей нет)
-  trend_window = 300,    -- окно для расчёта тренда (сек), тренд показывается «в минуту»
-  fmt = "space",         -- формат чисел: space = 174 848, plain = 174848, short = 174.8K
-  unit = "шт.",          -- подпись после количества
-  tz = 3,                -- часовой пояс для журнала (часов от UTC), МСК = 3
+  count_mode = "filter",
+  power_interval = 10,
+  fluid_interval = 15,
+  scan_interval = 20,        -- список предметов/жидкостей для экранов (сек)
+  scan_max_types = 4000,
+  stuck_sec = 120,
+  calc_sec = 30,
+  cpu_long_min = 30,
+  trend_window = 300,
+  fmt = "dot",               -- 1.000 / 10.000 / 1.250.000 ; space = 1 000 ; plain ; short
+  unit = "шт.",
+  tz = 3,
   alarm = {
     enabled = true,
-    beep = true,         -- пищать динамиком компьютера
-    cooldown = 60,       -- не чаще чем раз в N секунд
-    redstone_side = nil, -- сторона Redstone-карты/блока для сигнала тревоги (0..5) или nil
-    power_pct = 5,       -- тревога, если энергии в сети меньше N %
+    beep = true,
+    cooldown = 60,
+    redstone_side = nil,
+    power_pct = 5,
+    power_enabled = true,    -- тревога по энергии; выключи, если методы AE врут
   },
   auto = {
-    enabled = false,     -- автокрафт «держать в наличии» (item keep)
-    max_jobs = 2,        -- сколько своих заказов одновременно
-    reserve_cpu = 1,     -- сколько процессоров крафта всегда оставлять свободными для игроков
-    cooldown = 30,       -- пауза перед повторным заказом того же предмета (сек)
+    enabled = true,          -- поддержание уровня (экран «Поддержание»)
+    max_jobs = 2,
+    reserve_cpu = 1,
+    cooldown = 30,
+  },
+  books = {
+    enabled = true,
+    interval = 15,
+    filter = "any",          -- clean = только 1 чар, dirty = 2+, any = любые
+    selected = {},           -- [id зачарования] = true
+    custom = {},             -- { { id=, en=, ru= }, ... }
+    beep = true,
+  },
+  robots = {
+    enabled = true,
+    port = 4720,
+    strength = 400,
+    timeout = 20,
+  },
+  hud = {
+    enabled = true,
+    pins = {},               -- закреплённые предметы и жидкости для очков
   },
   log = { file = "/home/ae/ae_log.txt", max_kb = 32 },
   theme = {
-    bg = 0x000000, fg = 0xFFFFFF, dim = 0x999999, title_bg = 0x1E3C78, title_fg = 0xFFFFFF,
-    tab_bg = 0x333333, tab_fg = 0xCCCCCC, tab_on_bg = 0x2D7DD2, tab_on_fg = 0xFFFFFF,
-    ok = 0x33CC33, warn = 0xFFCC00, bad = 0xFF3333, info = 0x33CCFF, accent = 0xFF9900,
-    input_bg = 0x222222, sel = 0xFF00FF,
+    bg = 0x1A0A2E, fg = 0xFFFFFF, dim = 0xC8B8E0,
+    title_bg = 0x3D1A6E, title_fg = 0xFFFFFF,
+    tab_bg = 0x2A1248, tab_fg = 0xE8D8FF, tab_on_bg = 0x7B4BB7, tab_on_fg = 0xFFFFFF,
+    ok = 0x33CC33, warn = 0xFFCC00, bad = 0xFF3333, info = 0xD4B8FF, accent = 0xB388FF,
+    input_bg = 0x241040, sel = 0x9B6DFF, btn_bg = 0x4A2080, btn_fg = 0xFFFFFF,
+    border = 0x8B6BB5, home_bg = 0x2A1248,
   },
-  -- Счётчики. name = системное имя (видно командой find), damage = мета (nil = любая),
-  -- label = твоя подпись, min = порог тревоги, keep = держать в наличии (автокрафт), batch = макс. за 1 заказ,
-  -- group = группа (виджет «Счётчики» может показывать только одну группу), fluid = true для жидкости (name = имя жидкости).
-  items = {
-    { name = "minecraft:cobblestone", damage = 0, label = "Булыжник", min = 0, keep = 0, batch = 0, group = "main" },
-    { name = "minecraft:iron_ingot", damage = 0, label = "Железо", min = 256, keep = 0, batch = 0, group = "main" },
-    { name = "minecraft:redstone", damage = 0, label = "Редстоун", min = 256, keep = 0, batch = 0, group = "main" },
-  },
-  -- Подсказки состава для объяснения зависаний на старом OC: ["имя@мета"] = { out = выход_за_крафт, { name=, damage=, n= }, ... }
+  items = {},                -- правила поддержания: { name, damage, label, keep, batch }
   recipes = {},
-  pages = nil,           -- nil = раскладка строится автоматически под экран (команда layout auto)
+  pages = nil,
 }
