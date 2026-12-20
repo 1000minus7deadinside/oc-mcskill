@@ -502,7 +502,247 @@ do
   check("robots flood preset 0.05", robotsMod.PRESETS[1].delay == 0.05)
 end
 
----------------------------------------------------------------- 12. UI cache + startup probes
+---------------------------------------------------------------- 12. collectgarbage отсутствует (песочница OC)
+do
+  local oldGc = rawget(_G, "collectgarbage")
+  _G.collectgarbage = function()
+    error("attempt to call a nil value", 0)
+  end
+  local huge = {}
+  for i = 1, 12 do
+    huge[i] = { name = "mod:item" .. i, damage = 0, label = "Предмет " .. i, size = i, isCraftable = true }
+  end
+  huge.n = 12
+  local crafts = {
+    { getItemStack = function() return { name = "minecraft:stone", damage = 0, label = "Камень", size = 1 } end },
+  }
+  crafts.n = 1
+  local methods = { getItemsInNetwork = true, getCraftables = true }
+  local function copyList(src)
+    local t = { n = src.n or #src }
+    for i = 1, t.n do
+      local s = src[i]
+      if type(s) == "table" then
+        local c = {}
+        for k, v in pairs(s) do c[k] = v end
+        t[i] = c
+      else
+        t[i] = s
+      end
+    end
+    return t
+  end
+  local proxy = {
+    getItemsInNetwork = function() return copyList(huge) end,
+    getCraftables = function() return crafts end,
+  }
+  local oldPre = package.preload["component"]
+  package.loaded["component"] = nil
+  package.preload["ae_lib"] = nil
+  package.preload["component"] = function()
+    return {
+      list = function(kind)
+        local done = false
+        return function()
+          if done then return nil end
+          done = true
+          if kind == "me_controller" then return "me-gc" end
+        end
+      end,
+      type = function() return "me_controller" end,
+      proxy = function() return proxy end,
+      methods = function() return methods end,
+      getPrimary = function() return nil end,
+    }
+  end
+  package.loaded.ae_lib = nil
+  local Lgc = require("ae_lib")
+  local me = Lgc.newME()
+  check("gc ME created", me ~= nil)
+  local seen = 0
+  local n, err = me:foreachItem(100, function() seen = seen + 1 end)
+  check("foreachItem without collectgarbage", n == 12 and seen == 12, tostring(n) .. " " .. tostring(err) .. " seen=" .. seen)
+  local items, ntypes = me:listItems(100)
+  check("listItems without collectgarbage", items and #items == 12 and ntypes == 12, items and #items)
+  local clist = me:listCraftables(100)
+  check("listCraftables without collectgarbage", clist and #clist == 1, clist and #clist)
+  -- refreshLists в ae.lua вызывает listItems / listCraftables на открытых разделах
+  local Sref = { itemList = nil, craftList = nil }
+  local list, n2 = me:listItems(100)
+  if list then Sref.itemList = list end
+  local cl = me:listCraftables(100)
+  if cl then Sref.craftList = cl end
+  check("refreshLists path without collectgarbage", Sref.itemList and #Sref.itemList == 12 and Sref.craftList and #Sref.craftList == 1)
+  _G.collectgarbage = oldGc
+  package.preload["component"] = oldPre
+  package.loaded.ae_lib = nil
+  package.preload["ae_lib"] = function() return L end
+
+  local function slurpSrc(p)
+    local f = io.open(p, "r"); if not f then return "" end
+    local s = f:read("*a"); f:close(); return s
+  end
+  local runtime = {
+    "ae.lua", "ae_lib.lua", "ae_ui.lua", "ae_hud.lua", "ae_cfg.lua", "ae_books.lua",
+    "ae_net.lua", "ae_mod.lua", "ae_test.lua", "setup.lua",
+    "modules/items.lua", "modules/fluids.lua", "modules/craft.lua", "modules/keep.lua",
+    "modules/status.lua", "modules/books.lua", "modules/robots.lua", "modules/settings.lua",
+    "robot/agent.lua", "robot/rget.lua", "robot/setup.lua",
+    "robot/rprog/click.lua", "robot/rprog/hit.lua",
+  }
+  local foundGc = {}
+  for _, rel in ipairs(runtime) do
+    local src = slurpSrc(ROOT .. "/" .. rel)
+    if src:find("collectgarbage", 1, true) then foundGc[#foundGc + 1] = rel end
+  end
+  check("no collectgarbage in ae2 runtime files", #foundGc == 0, table.concat(foundGc, ","))
+end
+
+---------------------------------------------------------------- 13. удаление программ на ПК
+do
+  local nodes = {}
+  local function addDir(p) nodes[p] = { dir = true } end
+  local function addFile(p, n) nodes[p] = { dir = false, size = n or 10 } end
+  addDir("/"); addDir("/home"); addDir("/usr"); addDir("/usr/bin"); addDir("/bin")
+  addDir("/home/ae"); addFile("/home/ae/ae.lua", 100)
+  addFile("/home/ae_conf.lua", 20)
+  addFile("/home/.shrc", 8)
+  addDir("/home/bin"); addFile("/home/bin/ae.lua", 40); addFile("/home/bin/shop.lua", 80)
+  addFile("/home/old_prog.lua", 1500)
+  addDir("/home/old_folder"); addFile("/home/old_folder/a.lua", 50)
+  addFile("/usr/bin/extra.lua", 300)
+  addFile("/usr/bin/ae.lua", 40)
+  addFile("/usr/bin/ae_mod.lua", 40)
+  addFile("/usr/bin/ae_test.lua", 40)
+  addFile("/bin/ls.lua", 10)
+  addFile("/init.lua", 10)
+
+  local function children(dir)
+    local out = {}
+    local prefix = dir == "/" and "/" or (dir .. "/")
+    for p, _ in pairs(nodes) do
+      if p ~= dir and p:sub(1, #prefix) == prefix then
+        local rest = p:sub(#prefix + 1)
+        if rest ~= "" and not rest:find("/", 1, true) then out[#out + 1] = rest end
+      end
+    end
+    table.sort(out)
+    local i = 0
+    return function() i = i + 1; return out[i] end
+  end
+  local mock = {
+    exists = function(p) return nodes[p] ~= nil end,
+    isDirectory = function(p) return nodes[p] and nodes[p].dir == true end,
+    size = function(p) return nodes[p] and (nodes[p].size or 0) or 0 end,
+    list = function(p) return children(p) end,
+    remove = function(p)
+      if not nodes[p] then return nil, "нет файла" end
+      local kill = { p }
+      if nodes[p].dir then
+        local prefix = p .. "/"
+        for q, _ in pairs(nodes) do
+          if q:sub(1, #prefix) == prefix then kill[#kill + 1] = q end
+        end
+      end
+      for _, q in ipairs(kill) do nodes[q] = nil end
+      return true
+    end,
+  }
+
+  check("protect /home/ae", L.isProtectedPath("/home/ae") and L.isProtectedPath("/home/ae/ae.lua"))
+  check("protect ae2 /usr/bin", L.isProtectedPath("/usr/bin/ae") and L.isProtectedPath("/usr/bin/ae.lua")
+    and L.isProtectedPath("/usr/bin/ae_mod.lua") and L.isProtectedPath("/usr/bin/ae_test.lua"))
+  check("protect system paths", L.isProtectedPath("/bin") and L.isProtectedPath("/bin/ls.lua")
+    and L.isProtectedPath("/etc") and L.isProtectedPath("/lib") and L.isProtectedPath("/tmp")
+    and L.isProtectedPath("/init.lua") and L.isProtectedPath("/home/ae_conf.lua"))
+  check("user path not protected", not L.isProtectedPath("/home/old_prog.lua") and not L.isProtectedPath("/usr/bin/extra.lua"))
+
+  local listed = L.listUserPrograms(mock)
+  local byPath = {}
+  for _, e in ipairs(listed) do byPath[e.path] = e end
+  check("lists /home user file", byPath["/home/old_prog.lua"] ~= nil)
+  check("lists /home user folder", byPath["/home/old_folder"] and byPath["/home/old_folder"].kind == "dir")
+  check("lists /usr/bin user file", byPath["/usr/bin/extra.lua"] ~= nil)
+  check("lists /home/bin user launcher", byPath["/home/bin/shop.lua"] ~= nil)
+  check("hides /home/ae", byPath["/home/ae"] == nil and byPath["/home/ae/ae.lua"] == nil)
+  check("hides ae2 launchers", byPath["/usr/bin/ae.lua"] == nil and byPath["/home/bin/ae.lua"] == nil
+    and byPath["/usr/bin/ae_mod.lua"] == nil and byPath["/usr/bin/ae_test.lua"] == nil)
+  check("hides system files", byPath["/bin/ls.lua"] == nil and byPath["/init.lua"] == nil and byPath["/home/.shrc"] == nil)
+  check("row shows kind path size", L.uninstRowText(byPath["/home/old_prog.lua"]):find("[файл]", 1, true)
+    and L.uninstRowText(byPath["/home/old_prog.lua"]):find("/home/old_prog.lua", 1, true)
+    and L.uninstRowText(byPath["/home/old_folder"]):find("[папка]", 1, true))
+  check("size format B and KB", L.formatSize(512) == "512 Б" and L.formatSize(2048):find("КБ", 1, true) ~= nil, L.formatSize(2048))
+
+  local blocked, why = L.removeUserProgram("/home/ae", mock)
+  check("refuse delete /home/ae", blocked == false and nodes["/home/ae"] ~= nil, why)
+  local blocked2 = L.removeUserProgram("/usr/bin/ae.lua", mock)
+  check("refuse delete ae.lua launcher", blocked2 == false and nodes["/usr/bin/ae.lua"] ~= nil)
+  local blocked3 = L.removeUserProgram("/bin/ls.lua", mock)
+  check("refuse delete system file", blocked3 == false and nodes["/bin/ls.lua"] ~= nil)
+
+  local settings = tryMod("settings")
+  local msgs = {}
+  local Sset = {
+    cfg = cfg, uninstFs = mock, uninstOpen = false, listScroll = 0,
+    say = function(m, c) msgs[#msgs + 1] = { m, c } end,
+    save = function() return true end,
+    next = {},
+  }
+  cfg.hud = cfg.hud or { pins = {} }
+  Sset.cfg = cfg
+  local shown = {}
+  local Uset = {
+    area = function() return 1, 3, 80, 22 end,
+    line = function(_, _, _, _, text) shown[#shown + 1] = tostring(text or "") end,
+    btn = function() return 10 end,
+    hit = function() end,
+    drawList = function(_, _, _, rows)
+      if rows and rows.at then
+        for i = 1, rows.n do
+          local r = rows.at(i)
+          if r then shown[#shown + 1] = r.text end
+        end
+      end
+    end,
+  }
+  settings.draw(Sset, Uset)
+  settings.onTouch(Sset, 1, 1, { uninstOpen = true })
+  check("uninstaller opens from settings", Sset.uninstOpen == true)
+  shown = {}
+  settings.draw(Sset, Uset)
+  local blob = table.concat(shown, "\n")
+  check("uninstaller lists user program", blob:find("/home/old_prog.lua", 1, true) ~= nil, blob)
+  check("uninstaller hides protected ae2", blob:find("/home/ae", 1, true) == nil and blob:find("/usr/bin/ae.lua", 1, true) == nil, blob)
+
+  local target
+  for _, e in ipairs(Sset.uninstList or {}) do if e.path == "/home/old_prog.lua" then target = e end end
+  settings.onTouch(Sset, 1, 5, { row = 1, data = target })
+  check("delete asks confirmation", Sset.popup and Sset.popup.lines and tostring(Sset.popup.lines[1]):find("Точно удалить /home/old_prog.lua?", 1, true) ~= nil,
+    Sset.popup and Sset.popup.lines and Sset.popup.lines[1])
+  local titles = {}
+  for _, b in ipairs((Sset.popup and Sset.popup.buttons) or {}) do titles[#titles + 1] = b.title end
+  local titleBlob = table.concat(titles, ",")
+  check("confirm buttons Да, удалить / Отмена", titleBlob:find("Да, удалить", 1, true) and titleBlob:find("Отмена", 1, true), titleBlob)
+  check("file still present before confirm", nodes["/home/old_prog.lua"] ~= nil)
+  Sset.popup.onButton(Sset, "uninstNo")
+  check("cancel keeps file", nodes["/home/old_prog.lua"] ~= nil and Sset.popup == nil)
+
+  settings.onTouch(Sset, 1, 5, { row = 1, data = target })
+  Sset.popup.onButton(Sset, "uninstYes")
+  check("confirmed delete removes file", nodes["/home/old_prog.lua"] == nil)
+  local still = false
+  for _, e in ipairs(Sset.uninstList or {}) do if e.path == "/home/old_prog.lua" then still = true end end
+  check("list refreshed after delete", still == false)
+  local last = msgs[#msgs]
+  check("success status is green/ok", last and last[2] == "ok" and tostring(last[1]):find("Удалено", 1, true), last and last[1])
+
+  local prot = { path = "/home/ae", kind = "dir", size = 0 }
+  settings.onTouch(Sset, 1, 5, { row = 1, data = prot })
+  check("protected row does not open confirm", Sset.popup == nil)
+  check("protected row reports error", msgs[#msgs] and msgs[#msgs][2] == "bad")
+end
+
+---------------------------------------------------------------- 14. UI cache + startup probes
 do
   local lua = arg[-1] or "lua"
   local function slurp(p)
@@ -525,6 +765,17 @@ do
   check("home does not call getItemsInNetwork()", st:find("fullItems=0", 1, true) ~= nil, st)
   check("home does not call getCraftables()", st:find("fullCraft=0", 1, true) ~= nil, st)
   check("startup probe exit 0", rc2 == true or rc2 == 0, tostring(rc2) .. " " .. st)
+
+  os.remove("/tmp/ae2_gc_probe.txt")
+  local rc3 = os.execute(string.format("%q %q %q", lua, ROOT .. "/tests/gc_probe.lua", ROOT))
+  local gc = slurp("/tmp/ae2_gc_probe.txt")
+  check("gc probe exit 0", rc3 == true or rc3 == 0, tostring(rc3) .. " " .. gc)
+  check("gc probe monitor survived", gc:find("ok=true", 1, true) ~= nil, gc)
+  check("gc probe no collectgarbage crash", gc:find("collectgarbage", 1, true) == nil and gc:find("Ошибка монитора", 1, true) == nil, gc)
+  check("refreshLists scanned items without collectgarbage", (tonumber(gc:match("fullItems=(%d+)")) or 0) >= 1, gc)
+  check("craft scan without collectgarbage", (tonumber(gc:match("fullCraft=(%d+)")) or 0) >= 1, gc)
+  check("opened Предметы without crash", gc:find("Предметы=true", 1, true) ~= nil, gc)
+  check("opened all 8 sections without crash", gc:find("Настр.=true", 1, true) ~= nil and gc:find("Роботы=true", 1, true) ~= nil, gc)
 end
 
 print(string.format("=== Итог: %d OK, %d FAIL ===", passed, failed))
