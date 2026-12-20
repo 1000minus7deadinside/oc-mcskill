@@ -239,6 +239,8 @@ local function download(url)
 end
 
 local function writeFile(dest, data)
+  local parent = dest:match("^(.*)/[^/]+$")
+  if parent then ensureDir(parent) end
   local tmp = dest .. ".part"
   if fs.exists(tmp) then pcall(fs.remove, tmp) end
   local f, ferr = io.open(tmp, "w")
@@ -270,7 +272,20 @@ local PLAN = {
   { "ae2/ae_hud.lua",  "ae_hud.lua" },
   { "ae2/ae_cfg.lua",  "ae_cfg.lua" },
   { "ae2/ae_test.lua", "ae_test.lua" },
+  { "ae2/ae_books.lua","ae_books.lua" },
+  { "ae2/ae_net.lua",  "ae_net.lua" },
+  { "ae2/ae_mod.lua",  "ae_mod.lua" },
   { "ae2/setup.lua",   "setup.lua" },
+  { "ae2/modules/items.lua",    "modules/items.lua" },
+  { "ae2/modules/fluids.lua",   "modules/fluids.lua" },
+  { "ae2/modules/craft.lua",    "modules/craft.lua" },
+  { "ae2/modules/keep.lua",     "modules/keep.lua" },
+  { "ae2/modules/status.lua",   "modules/status.lua" },
+  { "ae2/modules/books.lua",    "modules/books.lua" },
+  { "ae2/modules/robots.lua",   "modules/robots.lua" },
+  { "ae2/modules/settings.lua", "modules/settings.lua" },
+  { "ae2/robot/rprog/click.lua", "rprog/click.lua" },
+  { "ae2/robot/rprog/hit.lua",   "rprog/hit.lua" },
 }
 
 local function main()
@@ -291,6 +306,8 @@ local function main()
     print("Не удалось создать папку " .. HOME .. ": " .. tostring(dirErr))
     return
   end
+  ensureDir(HOME .. "/modules")
+  ensureDir(HOME .. "/rprog")
 
   if fs.exists(HOME .. "/ae_conf.lua") then
     print("Нашёл /home/ae/ae_conf.lua — оставляю как есть (твои настройки экрана).")

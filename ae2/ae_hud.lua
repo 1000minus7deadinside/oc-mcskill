@@ -14,13 +14,15 @@ H.TYPES = {
   crafts = { title = "Крафты", cols = 44, lines = 7, desc = "занятые процессоры: что крафтят, %, сколько времени" },
   stuck = { title = "ЗАВИС", cols = 54, lines = 10, desc = "зависшие крафты красным с причиной (прячется, если всё хорошо)" },
   problems = { title = "Проблемы", cols = 54, lines = 10, desc = "все проблемы: красные и жёлтые" },
-  counters = { title = "Ресурсы", cols = 30, lines = 10, desc = "счётчики: Булыжник: 174 848 шт. (опция group)" },
+  counters = { title = "Ресурсы", cols = 30, lines = 10, desc = "правила поддержания и закрепления" },
+  pins = { title = "Закреплено", cols = 32, lines = 12, desc = "предметы и жидкости, закреплённые на очках" },
+  books = { title = "Книги", cols = 40, lines = 6, desc = "новые чародейские книги из МЭ рыболовов" },
   power = { title = "Энергия", cols = 28, lines = 4, desc = "энергия МЭ: проценты, расход, подача" },
   alarm = { title = "", cols = 34, lines = 3, desc = "мигающая красная плашка при тревоге" },
   reply = { title = "Ответ", cols = 52, lines = 12, desc = "ответ на команду из чата ($$)" },
   text = { title = "", cols = 30, lines = 4, desc = "своя заметка (строки через |)" },
 }
-H.TYPE_ORDER = { "summary", "crafts", "stuck", "problems", "counters", "power", "alarm", "reply", "text" }
+H.TYPE_ORDER = { "summary", "crafts", "stuck", "problems", "counters", "pins", "books", "power", "alarm", "reply", "text" }
 H.BLOCKED_CHAT = { quit = true, exit = true, q = true, reset = true, edit = true }
 
 function H.defaults()
@@ -38,15 +40,18 @@ function H.defaults()
     reply_sec = 12, reply_lines = 12,
     user = nil,                  -- ник: показывать только этому игроку (личная поверхность); nil = всем
     exclusive = true,            -- мост только для этой программы: при старте очистить (bridge.clear)
-    next_id = 8,
+    next_id = 10,
+    pins = {},
     widgets = {
       { id = 1, type = "summary", x = 0, y = 0, scale = 1, cols = 38, lines = 1 },
       { id = 2, type = "crafts", x = 0, y = 16, scale = 1, cols = 44, lines = 6 },
       { id = 3, type = "stuck", x = 0, y = 84, scale = 1, cols = 54, lines = 10 },
-      { id = 4, type = "counters", x = 0, y = 0, scale = 1, cols = 28, lines = 10, anchor = "right" },
-      { id = 5, type = "power", x = 0, y = 120, scale = 1, cols = 28, lines = 4, anchor = "right" },
+      { id = 4, type = "pins", x = 0, y = 0, scale = 1, cols = 32, lines = 12, anchor = "right" },
+      { id = 5, type = "power", x = 0, y = 140, scale = 1, cols = 28, lines = 4, anchor = "right" },
       { id = 6, type = "alarm", x = 0, y = 4, scale = 1.5, cols = 34, lines = 3, anchor = "middle" },
       { id = 7, type = "reply", x = 0, y = 0, scale = 1, cols = 52, lines = 12, vanchor = "bottom" },
+      { id = 8, type = "books", x = 0, y = 160, scale = 1, cols = 40, lines = 6 },
+      { id = 9, type = "counters", x = 0, y = 110, scale = 1, cols = 28, lines = 6, anchor = "right" },
     },
   }
 end
@@ -243,29 +248,53 @@ function R.problems(S, w) return problemLines(S, w, false) end
 function R.counters(S, w)
   local th, cfg, out = S.cfg.theme, S.cfg, {}
   for _, it in ipairs(cfg.items) do
-    if not w.group or w.group == (it.group or "main") then
+    if (it.keep or 0) > 0 and (not w.group or w.group == (it.group or "main")) then
       local d = S.data[L.key(it.name, it.damage)] or {}
       local t, c
       if d.n then
         t = (it.label or it.name) .. ": " .. num(d.n, cfg.fmt) .. " " .. (it.fluid and "mB" or cfg.unit); c = th.fg
-        if (it.min or 0) > 0 and d.n < it.min then c = th.bad elseif (it.keep or 0) > 0 and d.n < it.keep then c = th.warn end
-        local tr = L.trend(d.tr or {})
-        if tr and math.abs(tr) >= 1 then t = t .. " " .. (tr > 0 and "+" or "") .. num(tr, "short") .. "/м" end
+        if d.n < it.keep then c = th.warn end
       else t = (it.label or it.name) .. ": ?"; c = th.dim end
       out[#out + 1] = { t, c }
     end
   end
   return out
 end
+function R.pins(S, w)
+  local th, cfg, out = S.cfg.theme, S.cfg, {}
+  local pins = (cfg.hud and cfg.hud.pins) or {}
+  for _, p in ipairs(pins) do
+    local k = L.pinKey(p)
+    local n = S.pinCounts and S.pinCounts[k]
+    if n == nil and not p.fluid and S.me then n = S.me:count(p) end
+    if n == nil and p.fluid and S.fluids and S.fluids[p.name] then n = S.fluids[p.name].amount end
+    local unit = p.fluid and " mB" or (" " .. (cfg.unit or "шт."))
+    local t = (p.label or p.name) .. ": " .. (n ~= nil and num(n, cfg.fmt) or "?") .. unit
+    out[#out + 1] = { t, th.fg }
+  end
+  return out
+end
+function R.books(S, w)
+  local th, out = S.cfg.theme, {}
+  local now = computer.uptime()
+  for _, a in ipairs(S.bookAlerts or {}) do
+    if now - (a.t or 0) < 90 then out[#out + 1] = { a.text, th.warn } end
+  end
+  return out
+end
 function R.power(S, w)
   local th, p, out = S.cfg.theme, S.power, {}
-  if not p or not p.max or p.max <= 0 then return out end
-  local frac = math.max(0, math.min(1, (p.stored or 0) / p.max))
-  local n = math.floor(frac * 10 + 0.5)
-  local c = frac * 100 < S.cfg.alarm.power_pct and th.bad or (frac < 0.25 and th.warn or th.ok)
-  out[1] = { "Энергия МЭ " .. math.floor(frac * 100) .. "%  [" .. string.rep("|", n) .. string.rep(".", 10 - n) .. "]", c }
-  if p.use then out[2] = { "расход " .. num(p.use, "short") .. "/т  подача " .. num(p.inj or 0, "short") .. "/т", (p.inj or 0) < p.use and th.warn or th.dim } end
-  if p.online == false then out[#out + 1] = { "СЕТЬ БЕЗ ПИТАНИЯ", th.bad } end
+  local ev = S.powerInfo or L.powerEval(p, { responding = S.meResponding, alarm = S.cfg.alarm })
+  if ev.supported then
+    local frac = math.max(0, math.min(1, (ev.stored or 0) / ev.max))
+    local n = math.floor(frac * 10 + 0.5)
+    local c = ev.alarm and th.bad or (frac < 0.25 and th.warn or th.ok)
+    out[1] = { "Энергия МЭ " .. math.floor(frac * 100) .. "%  [" .. string.rep("|", n) .. string.rep(".", 10 - n) .. "]", c }
+  else
+    out[1] = { "Энергия: методы не поддерживаются", th.dim }
+  end
+  if ev.use then out[#out + 1] = { "расход " .. num(ev.use, S.cfg.fmt) .. "/т  подача " .. num(ev.inj or 0, S.cfg.fmt) .. "/т", th.dim } end
+  if ev.alarm then out[#out + 1] = { ev.alarm, th.bad } end
   return out
 end
 function R.alarm(S, w, st, now)

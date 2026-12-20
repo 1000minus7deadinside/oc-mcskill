@@ -50,10 +50,15 @@ else
     else info("Расширенного API процессоров нет (обычный OC). Причины видны для СВОИХ заказов + по рецептам-подсказкам.") end
   else no("getCpus: " .. tostring(e)) end
   local p = me:power()
-  if p.stored then ok("Энергия: " .. L.num(p.stored, "short") .. " / " .. L.num(p.max or 0, "short") .. " AE, расход " .. L.num(p.use or 0, "short") .. " AE/т")
-  else no("Энергию прочитать не удалось") end
+  local responding = me:responding()
+  local ev = L.powerEval(p, { responding = responding, alarm = { power_enabled = true, power_pct = 5 } })
+  info("Энергия сырые: stored=" .. tostring(p.raw and p.raw.stored) .. " max=" .. tostring(p.raw and p.raw.max) ..
+       " online=" .. tostring(p.raw and p.raw.online))
+  if ev.supported then ok("Энергия: " .. L.num(p.stored, "dot") .. " / " .. L.num(p.max or 0, "dot") .. " AE, расход " .. L.num(p.use or 0, "dot") .. " AE/т")
+  elseif responding then ok("Сеть отвечает, методы энергии не поддерживаются или max<=0 — ложную тревогу не поднимаем")
+  else no("Энергию прочитать не удалось и сеть не ответила") end
   local n, cr = me:count({ name = "minecraft:cobblestone", damage = 0 })
-  if n then ok("Булыжник в сети: " .. L.num(n) .. (cr and " (есть шаблон)" or "")) else no("getItemsInNetwork: " .. tostring(cr)) end
+  if n then ok("Булыжник в сети: " .. L.num(n, "dot") .. (cr and " (есть шаблон)" or "")) else no("getItemsInNetwork: " .. tostring(cr)) end
   info("Быстрый счёт getItemInNetwork: " .. (me:has("getItemInNetwork") and "есть" or "нет (обычный OC, считаем фильтром)"))
   local fl, fe = me:fluids()
   if fl then ok("Жидкости читаются") else info("Жидкости: " .. tostring(fe)) end
@@ -117,6 +122,13 @@ do
     local f = io.open("/home/ae/ae_methods.txt", "w")
     if f then f:write(table.concat(lines, "\n"), "\n"); f:close(); info("Тот же список записан в /home/ae/ae_methods.txt (edit /home/ae/ae_methods.txt)") end
   end
+end
+do
+  local mes = L.listME()
+  info("Компонентов МЭ: " .. #mes)
+  for _, m in ipairs(mes) do info("  " .. m.kind .. " " .. m.addr) end
+  if component.list("modem", true)() then info("Есть сетевая карта — можно управлять роботами (экран «Роботы»)")
+  else info("Сетевой карты нет — экран «Роботы» будет ждать Wireless Network Card") end
 end
 for _, t in ipairs({ "redstone", "beep", "internet" }) do
   if component.list(t, true)() then info("Есть необязательный компонент: " .. t) end

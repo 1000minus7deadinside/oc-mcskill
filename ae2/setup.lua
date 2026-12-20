@@ -1,16 +1,17 @@
--- setup.lua : сделать команды ae и ae_test доступными из любой папки; автозапуск.
--- setup            — создать /home/bin/ae.lua и /home/bin/ae_test.lua
+-- setup.lua : сделать команды ae, ae_test и ae_mod доступными из любой папки; автозапуск.
+-- setup            — создать /home/bin/ae.lua, ae_test.lua, ae_mod.lua
 -- setup autorun    — то же + запускать монитор сам при включении компьютера
 -- setup noautorun  — убрать автозапуск
 local fs = require("filesystem")
 local mode = ...
 fs.makeDirectory("/home/bin")
-for _, n in ipairs({ "ae", "ae_test" }) do
+fs.makeDirectory("/home/ae/modules")
+for _, n in ipairs({ "ae", "ae_test", "ae_mod" }) do
   local f = io.open("/home/bin/" .. n .. ".lua", "w")
   f:write('local f, e = loadfile("/home/ae/' .. n .. '.lua")\nif not f then error(e, 0) end\nreturn f(...)\n')
   f:close()
 end
-print("Команды ae и ae_test готовы (файлы в /home/bin).")
+print("Команды ae, ae_test и ae_mod готовы (файлы в /home/bin).")
 local rc = "/home/.shrc"
 local lines, has = {}, false
 local h = io.open(rc, "r")
